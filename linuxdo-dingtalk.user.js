@@ -3778,9 +3778,9 @@
 
   /* ---------- rail 右边缘拖拽调宽 ---------- */
   const RAIL_W_KEY = "linuxdo-dingtalk-rail-width";
-  const RAIL_W_MIN = 138;
-  const RAIL_W_MAX = 220;
-  const RAIL_W_COMPACT = 150;
+  const RAIL_W_MIN = 48;   // 钉钉 7.x 窄图标栏：不再支持拖宽，仅为固定栏保留钳制
+  const RAIL_W_MAX = 72;
+  const RAIL_W_COMPACT = 999; // 恒为纯图标模式
 
   function getRailWidth() {
     try {
@@ -7981,7 +7981,7 @@
 
   function applyTheme() {
     if (otherThemeActive()) {
-      console.warn("[linuxdo-dingtalk] 检测到 IDEA / 飞书 / 钉钉主题脚本已启用，钉钉主题自动避让。请只保留其中一个。");
+        console.warn("[linuxdo-dingtalk] 检测到 IDEA / 飞书 / 企业微信主题脚本已启用，钉钉主题自动避让。请只保留其中一个。");
       document.documentElement.classList.remove(ROOT_CLASS, LOCK_CLASS, "dingtalk-topic-open", "dingtalk-dark");
       document.body?.classList.remove("dingtalk-dark");
       removePanels();
