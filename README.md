@@ -4,7 +4,7 @@
 
 - 当前版本：**0.5.8.1**
 - 用户脚本：[`linuxdo-dingtalk.user.js`](linuxdo-dingtalk.user.js)
-- 许可证：MIT（保留原作者 Richy 署名）
+- 许可证：MIT
 
 ## 特性
 
@@ -96,7 +96,7 @@ localStorage.removeItem("linuxdo-dingtalk-view"),location.reload()
 linuxdo-dingtalk-ui/
 ├─ linuxdo-dingtalk.user.js   # 唯一交付物：油猴脚本（无构建步骤）
 ├─ README.md
-├─ LICENSE                     # MIT，保留原作者署名
+├─ LICENSE                     # MIT
 └─ snapshot/                   # 截图
 ```
 
@@ -116,4 +116,4 @@ node --check linuxdo-dingtalk.user.js   # 语法校验
 
 ## License
 
-MIT © 2026 Richy 及本项目贡献者
+MIT

@@ -3,7 +3,7 @@
 // @namespace    https://linux.do/
 // @version      0.5.8.1
 // @description  将 Linux DO 换成钉钉 7.x 桌面端风格；支持浅色/深色/跟随系统，并保留原站交互。
-// @author       Richy
+// @author       linuxdo-dingtalk-ui contributors
 // @match        https://linux.do/*
 // @icon         https://linux.do/favicon.ico
 // @grant        none
