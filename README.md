@@ -2,7 +2,7 @@
 
 把 [Linux DO](https://linux.do/) 的网页布局换成钉钉 7.x 桌面端风格，同时继续使用原站真实数据、路由、通知与回复能力。
 
-- 当前版本：**0.5.8.1**（fork 基线：上游 v0.5.8）
+- 当前版本：**0.5.8.1**
 - 用户脚本：[`linuxdo-dingtalk.user.js`](linuxdo-dingtalk.user.js)
 - 许可证：MIT（保留原作者 Richy 署名）
 
@@ -15,7 +15,7 @@
 - 未读角标、阅读位置记忆、书签、楼层回复定位、已发消息编辑
 - 自定义聊天背景水印、单字 / 九宫格伪装头像
 - 图片大图预览（滚轮 25%～500% 缩放）
-- 与企业微信版 / 飞书版 / IDEA 版外观脚本自动互斥避让，同一时间只启用一套
+- 与飞书版 / IDEA 版等其他外观脚本自动互斥避让，同一时间只启用一套
 - 右上角随时切回 Linux DO 原生视图
 
 ## 安装
@@ -72,7 +72,7 @@ https://github.com/<你的用户名>/linuxdo-dingtalk-ui/raw/main/linuxdo-dingta
 2. 若手动粘贴安装：编辑器里必须**先删光模板**再粘贴，否则会出现两个 `==UserScript==` 头，`@match` 不生效
 3. 只支持 Chrome / Edge / Firefox + Tampermonkey；Safari 需使用其他脚本管理器
 
-**之前装过企业微信版 / 飞书版 / IDEA 版皮肤？**
+**之前装过飞书版 / IDEA 版等其他皮肤？**
 多套皮肤同时启用会**自动互斥避让**（后激活的一方让位），控制台会输出「检测到 … 主题脚本已启用」警告。请在 Tampermonkey 中只保留一套。
 
 **页面显示的是原版，右下角也没有悬浮按钮？**
@@ -87,23 +87,8 @@ localStorage.removeItem("linuxdo-dingtalk-view"),location.reload()
 **控制台出现 `content_main.js` 之类的报错？**
 那是其他浏览器扩展的报错，与本脚本无关。
 
-**设置（视图 / 主题 / 宽度）和企微版会互相影响吗？**
+**设置（视图 / 主题 / 宽度）会和其他皮肤脚本互相影响吗？**
 不会。本脚本所有本地存储键使用独立的 `linuxdo-dingtalk-*` 前缀。
-
-## 与上游的差异
-
-本项目 fork 自 [Blackwindow6/linuxdo-wecom-ui](https://github.com/Blackwindow6/linuxdo-wecom-ui) v0.5.8 并做了钉钉 7.x 换皮：
-
-| 项 | 上游（企微版） | 本项目（钉钉版） |
-| --- | --- | --- |
-| 左侧导航 | 162px 文字导航 | 54px 纯图标栏 |
-| 会话列表宽 | 304px | 256px |
-| 主色 | #1A87FF 系 | #1677FF |
-| 本人气泡 | 微信绿 #95EC69 | 浅蓝 #DCEEFF |
-| 深色强调 | #338CFF | #1668DC |
-| 内部类名 | `.wecom-*` / `--wc-*` | `.dingtalk-*` / `--dt-*` |
-
-由于类名全量改名，**上游更新无法直接 diff 合并**，需手工移植（移植时重点关注 composer 桥接段）。
 
 ## 项目结构
 
@@ -112,8 +97,7 @@ linuxdo-dingtalk-ui/
 ├─ linuxdo-dingtalk.user.js   # 唯一交付物：油猴脚本（无构建步骤）
 ├─ README.md
 ├─ LICENSE                     # MIT，保留原作者署名
-├─ docs/superpowers/specs/     # 设计文档
-└─ snapshot/                   # 截图（待补）
+└─ snapshot/                   # 截图
 ```
 
 ## 开发
@@ -122,12 +106,9 @@ linuxdo-dingtalk-ui/
 node --check linuxdo-dingtalk.user.js   # 语法校验
 ```
 
-设计文档见 [`docs/superpowers/specs/`](docs/superpowers/specs/)。
-
 ## 更新日志
 
-- **0.5.8.1** — 首个钉钉版：全量换皮（类名 / token / 图标栏 / 配色 / favicon）、与上游企微版互斥避让、独立的 localStorage 前缀；修复启动时栏宽被钳制到 138px 的问题
-- **0.5.8** — 上游基线（linuxdo-wecom-ui）
+- **0.5.8.1** — 首个钉钉版：全量换肤（类名 / token / 图标栏 / 配色 / favicon）、与其他外观脚本互斥避让、独立的 localStorage 前缀；修复启动时栏宽被钳制到 138px 的问题
 
 ## 声明
 
@@ -135,4 +116,4 @@ node --check linuxdo-dingtalk.user.js   # 语法校验
 
 ## License
 
-MIT © 2026 Richy（原项目 linuxdo-wecom-ui）及本项目贡献者
+MIT © 2026 Richy 及本项目贡献者

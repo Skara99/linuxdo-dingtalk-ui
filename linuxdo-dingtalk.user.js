@@ -3389,7 +3389,7 @@
     } catch { /* ignore */ }
   }
 
-  /** 与仓库内其他外观脚本互斥避让（注意：linuxdo-wecom-theme 为上游企微版标识） */
+  /** 与仓库内其他外观脚本互斥避让 */
   function otherThemeActive() {
     return !!document.getElementById("linuxdo-idea-theme") ||
       document.documentElement.classList.contains("idea-ide-theme") ||
@@ -7981,7 +7981,7 @@
 
   function applyTheme() {
     if (otherThemeActive()) {
-        console.warn("[linuxdo-dingtalk] 检测到 IDEA / 飞书 / 企业微信主题脚本已启用，钉钉主题自动避让。请只保留其中一个。");
+        console.warn("[linuxdo-dingtalk] 检测到其他主题脚本已启用，钉钉主题自动避让。请只保留其中一个。");
       document.documentElement.classList.remove(ROOT_CLASS, LOCK_CLASS, "dingtalk-topic-open", "dingtalk-dark");
       document.body?.classList.remove("dingtalk-dark");
       removePanels();

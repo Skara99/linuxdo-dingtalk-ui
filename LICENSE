@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 Richy (original project: linuxdo-wecom-ui)
+Copyright (c) 2026 Richy
 Copyright (c) 2026 linuxdo-dingtalk-ui contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -13,10 +13,8 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-This project is a fork of https://github.com/Blackwindow6/linuxdo-wecom-ui
-(baseline v0.5.8), reskinned to imitate DingTalk 7.x desktop style. It only
-changes the front-end appearance of linux.do and is not affiliated with or
-representative of Alibaba Group, DingTalk, or Linux DO.
+This project only changes the front-end appearance of linux.do and is
+not affiliated with or representative of Alibaba Group, DingTalk, or Linux DO.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
