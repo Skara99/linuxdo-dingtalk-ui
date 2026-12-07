@@ -1,6 +1,6 @@
 {
   "name": "linuxdo-dingtalk-ui",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "Linux DO · 钉钉 IM 外观：把 linux.do 网页换成钉钉 7.x 桌面端风格的单文件 Tampermonkey 用户脚本。",

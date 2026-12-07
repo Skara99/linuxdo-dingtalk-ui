@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Linux DO · 钉钉 IM 外观
 // @namespace    https://linux.do/
-// @version      0.6.0
+// @version      0.6.1
 // @description  将 Linux DO 换成钉钉 7.x 桌面端风格；支持浅色/深色/跟随系统，并保留原站交互。
 // @author       linuxdo-dingtalk-ui contributors
 // @match        https://linux.do/*
@@ -403,23 +403,33 @@ const AVATAR_COLORS = [
 
   const API_TIMEOUT_MS = 15000; // 弱网兜底：只作用于 JSON 只读请求；上传/发帖走原生 fetch 不受限
 
+  // 与站点自身 AJAX 完全同形：linux.do 风控对「裸 JSON」请求直接回 403
+  function apiHeaders(extra) {
+    return {
+      Accept: "application/json",
+      "X-Requested-With": "XMLHttpRequest",
+      "Discourse-Present": "true",
+      ...extra
+    };
+  }
+
   async function api(path, options = {}) {
-    const { timeoutMs = API_TIMEOUT_MS, signal, ...rest } = options;
+    const { timeoutMs = API_TIMEOUT_MS, signal, headers, ...rest } = options;
     let lastError;
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = signal ? null : new AbortController();
       const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
       try {
         const resp = await fetch(path, {
-          headers: { Accept: "application/json" },
+          headers: apiHeaders(headers),
           credentials: "same-origin",
           ...rest,
           signal: signal || (controller && controller.signal)
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status}`), { httpStatus: resp.status });
         return await resp.json();
       } catch (error) {
-        // 超时与网络错误重试一次；HTTP 状态错误不重试（404 重拉无意义）
+        // 超时与网络错误重试一次；HTTP 状态错误不重试（404/403 重拉无意义）
         const aborted = !signal && error?.name === "AbortError";
         if (aborted) error = new Error(`请求超时（约 ${Math.round(timeoutMs / 1000)} 秒）`);
         const retriable = !signal && attempt === 0 && (aborted || error instanceof TypeError);
@@ -2223,7 +2233,19 @@ const AVATAR_COLORS = [
       console.error("[linuxdo-dingtalk] list load failed", { apiPath, error });
       const body = document.querySelector(".dingtalk-list-body");
       const reason = error instanceof Error ? error.message : String(error);
-      if (body) body.innerHTML = `<div class="dingtalk-list-status">列表加载失败：${escapeHtml(reason)}</div>`;
+      if (!body) return;
+      if (error?.httpStatus === 403) {
+        // 站点拒绝访问：多为未登录或 Cloudflare 质询。切回原生视图让用户完成登录/验证。
+        body.innerHTML = `<div class="dingtalk-list-status">列表加载失败：站点拒绝访问（HTTP 403），多为未登录或风控验证。<br>3 秒后自动切回原生视图，登录 / 通过验证后点右下角蓝色按钮返回。</div>`;
+        setTimeout(() => {
+          if (getViewMode() !== "native") {
+            setViewMode("native");
+            location.reload();
+          }
+        }, 3000);
+        return;
+      }
+      body.innerHTML = `<div class="dingtalk-list-status">列表加载失败：${escapeHtml(reason)}</div>`;
     } finally {
       if (requestSerial === listState.requestSerial) listState.loading = false;
     }
