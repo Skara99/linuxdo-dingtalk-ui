@@ -2096,14 +2096,23 @@
       const reason = error instanceof Error ? error.message : String(error);
       if (!body) return;
       if (error?.httpStatus === 403) {
-        // 站点拒绝访问：多为未登录或 Cloudflare 质询。切回原生视图让用户完成登录/验证。
-        body.innerHTML = `<div class="dingtalk-list-status">列表加载失败：站点拒绝访问（HTTP 403），多为未登录或风控验证。<br>3 秒后自动切回原生视图，登录 / 通过验证后点右下角蓝色按钮返回。</div>`;
-        setTimeout(() => {
-          if (getViewMode() !== "native") {
-            setViewMode("native");
-            location.reload();
-          }
-        }, 3000);
+        // 站点拒绝访问：多为未登录或 Cloudflare 质询。不再强制切换视图，交给用户决定。
+        body.innerHTML = `
+          <div class="dingtalk-list-status">列表加载失败：站点拒绝访问（HTTP 403）。多为未登录或 Cloudflare 人机验证：点下方按钮去原生视图完成登录 / 验证，再切回来即可。</div>
+          <div style="display:flex; gap:8px; justify-content:center; padding:12px 20px;">
+            <button class="dingtalk-empty-btn" data-act="retry">重试</button>
+            <button class="dingtalk-empty-btn" data-act="native">去原生视图登录 / 验证</button>
+          </div>`;
+        body.querySelectorAll("button[data-act]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (btn.dataset.act === "retry") {
+              loadList(apiPath, true);
+            } else {
+              setViewMode("native");
+              location.reload();
+            }
+          });
+        });
         return;
       }
       body.innerHTML = `<div class="dingtalk-list-status">列表加载失败：${escapeHtml(reason)}</div>`;

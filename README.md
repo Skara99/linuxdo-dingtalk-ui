@@ -94,7 +94,7 @@ localStorage.removeItem("linuxdo-dingtalk-view"),location.reload()
 是装饰性分组：按话题 ID 奇偶随机分配，不影响任何功能；未读数、回复、定位都是真实数据。
 
 **列表提示「站点拒绝访问（HTTP 403）」？**
-多为未登录或站点风控（Cloudflare）人机验证。脚本会自动切回原生视图：完成登录或通过验证后，点右下角蓝色悬浮按钮切回钉钉视图。
+多为未登录或站点风控（Cloudflare）人机验证。点列表中的「去原生视图登录 / 验证」按钮，在原生页面完成登录或通过验证后，点右下角蓝色悬浮按钮切回钉钉视图；也可直接点「重试」。
 
 ## 项目结构
 
@@ -126,7 +126,8 @@ npm run check                         # 三合一
 
 ## 更新日志
 
-- **0.6.1** — 修复列表接口被站点拒绝（HTTP 403）：GET 请求补齐 `X-Requested-With` / `Discourse-Present` 头，与站点自身 AJAX 完全同形；遇 403 给出可操作提示并 3 秒后自动切回原生视图，方便完成登录 / 人机验证
+- **0.6.2** — 403 时不再强制 3 秒后自动切回原生视图（会把用户留在原生视图、看起来像皮肤失效）：改为「重试」与「去原生视图登录 / 验证」两个按钮，由用户决定切换时机
+- **0.6.1** — 修复列表接口被站点拒绝（HTTP 403）：GET 请求补齐 `X-Requested-With` / `Discourse-Present` 头，与站点自身 AJAX 完全同形；遇 403 给出可操作提示
 - **0.6.0** — 工程化重构与性能优化：源码拆分为 `src/`（theme.css + pure.js + main.js）+ 零依赖 `build.mjs`，交付物仍是单文件脚本；新增 node:test 纯函数单测与 GitHub Actions CI；脚本头内置 `@updateURL`/`@downloadURL`（Tampermonkey 自动检查更新）与 `@noframes`（iframe 双保险）；主 MutationObserver 合并选择器并在待渲染帧直接跳过、composer 等待观察范围缩小到 `#reply-control`；`api()` 增加 15s 超时与一次重试；角标定时器后台标签页跳过；删除飞书 fork 残留的 strip / titlebar 死代码；快照图压缩 66%
 - **0.5.8.1** — 首个钉钉版：全量换肤（类名 / token / 图标栏 / 配色 / favicon）、与其他外观脚本互斥避让、独立的 localStorage 前缀；修复启动时栏宽被钳制到 138px 的问题
 
