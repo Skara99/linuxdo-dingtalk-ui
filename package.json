@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Linux DO · 钉钉 IM 外观：把 linux.do 网页换成钉钉 7.x 桌面端风格的单文件 Tampermonkey 用户脚本。",
   "license": "MIT",
-  "downloadUrl": "https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js",
+  "downloadUrl": "https://github.com/Skara99/linuxdo-dingtalk-ui/raw/master/linuxdo-dingtalk.user.js",
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test tests",

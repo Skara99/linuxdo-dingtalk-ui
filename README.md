@@ -27,7 +27,7 @@
 Raw 安装入口：
 
 ```text
-https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
+https://github.com/Skara99/linuxdo-dingtalk-ui/raw/master/linuxdo-dingtalk.user.js
 ```
 
 **更新**：脚本头已内置 `@updateURL` / `@downloadURL`，Tampermonkey 会按其检查周期自动提示更新；也可以随时重开 Raw 链接手动覆盖。

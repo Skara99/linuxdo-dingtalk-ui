@@ -8,9 +8,9 @@
 // @icon         https://linux.do/favicon.ico
 // @noframes
 // @grant        none
-// @updateURL    https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
-// @downloadURL  https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
-// @homepageURL  https://github.com/ddsyw/linuxdo-dingtalk-ui
+// @updateURL    https://github.com/Skara99/linuxdo-dingtalk-ui/raw/master/linuxdo-dingtalk.user.js
+// @downloadURL  https://github.com/Skara99/linuxdo-dingtalk-ui/raw/master/linuxdo-dingtalk.user.js
+// @homepageURL  https://github.com/Skara99/linuxdo-dingtalk-ui
 // @license      MIT
 // @run-at       document-start
 // ==/UserScript==
