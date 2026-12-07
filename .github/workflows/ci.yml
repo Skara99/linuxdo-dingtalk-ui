@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 构建（零依赖）
+        run: node build.mjs
+      - name: 用户脚本语法校验
+        run: node --check linuxdo-dingtalk.user.js
+      - name: 纯函数单测
+        run: node --test tests
+      - name: 构建产物须与 src 同步提交
+        run: git diff --exit-code -- linuxdo-dingtalk.user.js

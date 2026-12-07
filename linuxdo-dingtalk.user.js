@@ -1,19 +1,146 @@
 // ==UserScript==
 // @name         Linux DO · 钉钉 IM 外观
 // @namespace    https://linux.do/
-// @version      0.5.8.1
+// @version      0.6.0
 // @description  将 Linux DO 换成钉钉 7.x 桌面端风格；支持浅色/深色/跟随系统，并保留原站交互。
 // @author       linuxdo-dingtalk-ui contributors
 // @match        https://linux.do/*
 // @icon         https://linux.do/favicon.ico
+// @noframes
 // @grant        none
+// @updateURL    https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
+// @downloadURL  https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
+// @homepageURL  https://github.com/ddsyw/linuxdo-dingtalk-ui
+// @license      MIT
 // @run-at       document-start
 // ==/UserScript==
 
 (function () {
   "use strict";
 
-  /* ============================== 常量 ============================== */
+  // @noframes 双保险：即使脚本管理器忽略该指令，iframe 内也不启动整套 UI。
+  if (window.top !== window.self) return;
+
+/* 纯函数与纯常量：无 DOM / 无网络依赖，node --test 可直接单测。
+ * 构建时由 build.mjs 去掉 export 前缀并入用户脚本。 */
+
+const AVATAR_COLORS = [
+    "#1677FF", "#13C2C2", "#5B8FF9", "#8B6CFF",
+    "#10B981", "#E6A23C", "#61758A", "#E85D5D"
+  ];
+  function escapeHtml(text) {
+    return String(text ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+  }
+
+  function debounce(fn, wait) {
+    let timer;
+    return function (...args) {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn.apply(this, args), wait);
+    };
+  }
+
+  function avatarColor(name) {
+    let hash = 0;
+    const s = String(name || "?");
+    for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) | 0;
+    return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
+  }
+
+  function avatarLetter(name) {
+    const s = String(name || "?").trim();
+    const ch = [...s][0] || "?";
+    return /[a-z]/i.test(ch) ? ch.toUpperCase() : ch;
+  }
+  function formatTime(iso) {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const now = Date.now();
+    const diff = now - date.getTime();
+    const minute = 60e3, hour = 3600e3, day = 86400e3;
+    if (diff < minute) return "刚刚";
+    if (diff < hour) return `${Math.floor(diff / minute)} 分钟前`;
+    if (diff < day && date.getDate() === new Date().getDate()) {
+      return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+    }
+    if (diff < 2 * day) return "昨天";
+    if (diff < 365 * day) return `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, "0")}`;
+    return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+  }
+
+  function formatClock(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    return `${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  }
+  function normalizeUsername(name) {
+    return String(name ?? "").trim().replace(/^@/, "").toLowerCase();
+  }
+
+  function normalizeUserId(value) {
+    const id = String(value ?? "").trim();
+    return id ? id.toLowerCase() : "";
+  }
+  function booleanFlag(value) {
+    return value === true || value === 1 || value === "1" ||
+      (typeof value === "string" && value.trim().toLowerCase() === "true");
+  }
+  function isTopicPath(pathname) {
+    return /^\/t\//.test(pathname);
+  }
+
+  /** /t/:slug/:id(/:post) 或 /t/:id(/:post) */
+  function topicRouteFromPath(pathname) {
+    const parts = String(pathname || "").split("/").filter(Boolean);
+    if (parts[0] !== "t" || parts.length < 2) return { topicId: null, postNumber: 0, slug: "" };
+    const postOf = (value) => (/^\d+$/.test(value || "") ? Number(value) : 0);
+    if (/^\d+$/.test(parts[1])) {
+      return { topicId: Number(parts[1]), postNumber: postOf(parts[2]), slug: "" };
+    }
+    if (/^\d+$/.test(parts[2] || "")) {
+      return { topicId: Number(parts[2]), postNumber: postOf(parts[3]), slug: parts[1] };
+    }
+    return { topicId: null, postNumber: 0, slug: parts[1] || "" };
+  }
+
+  function topicIdFromPath(pathname) {
+    return topicRouteFromPath(pathname).topicId;
+  }
+
+  function postNumberFromPath(pathname) {
+    return topicRouteFromPath(pathname).postNumber;
+  }
+  function mulberry32(a) {
+    a |= 0;
+    return function () {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function seededShuffle(arr, seed) {
+    const rng = mulberry32(seed);
+    const copy = arr.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+
+  /* ============================== 主题样式（构建时从 src/theme.css 内联） ============================== */
+
+  const THEME_CSS = "/* ---------- Token ---------- */\n.dingtalk-im-theme {\n  color-scheme: light !important;\n  --dt-blue: #1677FF;\n  --dt-blue-hover: #0958D9;\n  --dt-blue-soft: #E6F4FF;\n  --dt-blue-chip: #BAE0FF;\n  --dt-title: #171B23;\n  --dt-accent: #1677FF;\n  --dt-accent-soft: #E6F4FF;\n  --dt-nav2-bg: #FFFFFF;\n  --dt-nav2-border: #E6E8EB;\n  --dt-text: #171B23;\n  --dt-text-2: #484B51;\n  --dt-text-3: #8A8F99;\n  --dt-text-4: #B0B4BE;\n  --dt-bg: #FFFFFF;\n  --dt-chat-bg: #F5F6F7;\n  --dt-hover: #F2F3F5;\n  --dt-active: #E6F4FF;\n  --dt-bubble-other: #FFFFFF;\n  --dt-bubble-me: #DCEEFF;\n  --dt-border: #E6E8EB;\n  --dt-border-strong: #D5D8DE;\n  --dt-danger: #FF4D4F;\n  --dt-rail-bg: #F5F6F7;\n  --dt-strip-bg: transparent;\n  --dt-nav: 54px;\n  --dt-nav2w: 0px;\n  --dt-strip: 0px;\n  --dt-list: 256px;\n  --dt-header-h: 0px;\n  --dt-font: \"PingFang SC\", \"Microsoft YaHei\", \"Helvetica Neue\", Inter, -apple-system, BlinkMacSystemFont, sans-serif;\n  --radius: 8px;\n\n  --primary: var(--dt-text);\n  --primary-medium: var(--dt-text-2);\n  --primary-low: var(--dt-text-3);\n  --secondary: var(--dt-bg);\n  --tertiary: var(--dt-accent);\n  --header_background: #FFFFFF;\n  --header_primary: var(--dt-text);\n  --d-hover: var(--dt-hover);\n}\n\n/* 整站颜色模式：由运行时同步 html/body 与站点 stylesheet */\nhtml.dingtalk-im-theme,\nhtml.dingtalk-im-theme body {\n  color-scheme: light !important;\n}\n\n/* ---------- 字体与基础 ---------- */\n.dingtalk-im-theme body { font-family: var(--dt-font) !important; }\n\n/* 站点无全局 border-box：自绘面板统一盒模型，否则 padding 会加宽导致互相堆叠 */\n.dingtalk-rail, .dingtalk-rail *,\n.dingtalk-list-panel, .dingtalk-list-panel *,\n.dingtalk-chat-panel, .dingtalk-chat-panel *,\n.dingtalk-mode-fab { box-sizing: border-box; }\n\n/* ---------- 顶栏视觉隐藏（保留 DOM，供 user-menu 挂载/点击） ---------- */\n.dingtalk-im-theme .d-header-wrap,\n.dingtalk-im-theme .d-header {\n  position: fixed !important;\n  left: 0 !important; top: 0 !important;\n  width: 0 !important; height: 0 !important;\n  max-width: 0 !important; max-height: 0 !important;\n  overflow: hidden !important;\n  opacity: 0 !important;\n  pointer-events: none !important;\n  margin: 0 !important; padding: 0 !important;\n  border: none !important;\n  clip: rect(0, 0, 0, 0) !important;\n  z-index: -1 !important;\n}\n/* 允许脚本对用户按钮做 programmatic click */\n.dingtalk-im-theme #current-user,\n.dingtalk-im-theme #toggle-current-user,\n.dingtalk-im-theme .header-dropdown-toggle.current-user {\n  pointer-events: auto !important;\n}\n.dingtalk-im-theme #main-outlet-wrapper {\n  padding-top: var(--dt-header-h) !important;\n  margin-left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip)) !important;\n}\n\n/* ---------- 展开栏：原生侧栏原样搬入（内容与文案不变，≡ 滑出） ---------- */\n.dingtalk-im-theme.dingtalk-nav2-open { --dt-nav2w: 240px; }\nhtml.dingtalk-im-theme body .sidebar-wrapper {\n  display: block !important;\n  position: fixed;\n  left: var(--dt-nav); top: 0; bottom: 0;\n  width: 240px !important;\n  background-color: #FFFFFF !important;\n  background-image: none !important;\n  backdrop-filter: none !important;\n  box-shadow: none !important;\n  border-right: 1px solid var(--dt-border);\n  z-index: 600;\n  transform: translateX(-105%);\n  visibility: hidden;\n  transition: transform 0.18s ease, visibility 0.18s;\n  /* 站点可能是深色方案：强制钉钉浅色调色板 */\n  --primary: var(--dt-text);\n  --primary-medium: var(--dt-text-2);\n  --primary-low: var(--dt-text-3);\n  --primary-low-mid: #BBBFC4;\n  --primary-very-low: #F0F2F5;\n  --primary-50: #F5F6F7;\n  --primary-100: #EBEDEF;\n  --primary-200: #E8E9EB;\n  --primary-300: #DEE0E3;\n  --secondary: #FFFFFF;\n  --tertiary: var(--dt-accent);\n  --quaternary: var(--dt-accent);\n  --d-hover: var(--dt-hover);\n  --d-sidebar-background: #FFFFFF;\n  --d-sidebar-border-color: var(--dt-border);\n  color: var(--dt-text);\n}\n/* 可能盖住白底的子层/伪层一律透明 */\nhtml.dingtalk-im-theme body .sidebar-wrapper *,\nhtml.dingtalk-im-theme body .sidebar-wrapper *::before,\nhtml.dingtalk-im-theme body .sidebar-wrapper *::after {\n  background-color: transparent !important;\n  background-image: none !important;\n  backdrop-filter: none !important;\n}\n.dingtalk-im-theme.dingtalk-nav2-open .sidebar-wrapper {\n  transform: none;\n  visibility: visible;\n}\n/*\n * 锁定态把 #main-outlet-wrapper 设成 pointer-events:none，\n * 而 Discourse 的 .sidebar-wrapper 在其内部 → 展开后只能看不能点。\n * 侧栏自身及子元素显式恢复点击。\n */\n.dingtalk-im-theme .sidebar-wrapper,\n.dingtalk-im-theme .sidebar-wrapper * {\n  pointer-events: auto !important;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-container {\n  height: 100%;\n  border-right: none;\n}\n/* 侧栏内部元素统一到钉钉浅色观感 */\n.dingtalk-im-theme .sidebar-wrapper .sidebar-section-header,\n.dingtalk-im-theme .sidebar-wrapper .sidebar-section-header-text {\n  color: var(--dt-text-3) !important;\n}\n.dingtalk-im-theme .sidebar-wrapper .sidebar-section-link {\n  color: var(--dt-text-2) !important;\n  border-radius: 8px;\n  transition: background-color 0.15s;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-section-link:hover {\n  background-color: var(--dt-hover) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-section-link.active {\n  background-color: var(--dt-active) !important;\n  color: var(--dt-accent) !important;\n}\n.dingtalk-im-theme .sidebar-wrapper .sidebar-section-content svg,\n.dingtalk-im-theme .sidebar-wrapper .sidebar-section-link-prefix {\n  color: var(--dt-text-3);\n}\n/* 底部黑色聊天抽屉与侧栏底栏（用户栏）会破坏三栏观感，隐藏（不限于 sidebar 内部） */\n.dingtalk-im-theme .chat-drawer-container,\n.dingtalk-im-theme #chat-drawer,\n.dingtalk-im-theme .chat-drawer,\n.dingtalk-im-theme [class*=\"sidebar-footer\"],\n.dingtalk-im-theme [id*=\"chat-drawer\"] {\n  display: none !important;\n}\n\n/*\n * 原生用户菜单必须留在 .user-menu-dropdown-wrapper 内：\n * Discourse 用该父层判断“点击菜单内/外”，拆出子节点会让所有菜单项在\n * pointerdown 阶段被误判为外部点击。打开时仅解除顶栏祖先的裁剪。\n */\n.dingtalk-im-theme.dingtalk-notif-open .d-header-wrap,\n.dingtalk-im-theme.dingtalk-notif-open .d-header {\n  overflow: visible !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  pointer-events: none !important;\n  clip: auto !important;\n  z-index: 450 !important;\n}\n.dingtalk-im-theme.dingtalk-notif-open .user-menu-dropdown-wrapper {\n  overflow: visible !important;\n  pointer-events: none !important;\n  visibility: visible !important;\n}\n.dingtalk-im-theme.dingtalk-notif-open .d-header .contents > :not(.panel),\n.dingtalk-im-theme.dingtalk-notif-open .d-header .panel > :not(.user-menu-dropdown-wrapper) {\n  visibility: hidden !important;\n  pointer-events: none !important;\n}\n/* 左侧栏头像通知：仅在 html.dingtalk-notif-open 时显示，避免关不掉 */\n.dingtalk-im-theme .user-menu.dingtalk-user-menu-float,\n.dingtalk-im-theme .user-menu.revamped.menu-panel.dingtalk-user-menu-float,\n.dingtalk-im-theme .user-menu.menu-panel.dingtalk-user-menu-float {\n  display: none !important;\n  opacity: 0 !important;\n  visibility: hidden !important;\n  pointer-events: none !important;\n}\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {\n  display: block !important;\n  position: fixed !important;\n  left: 8px !important;\n  top: calc(var(--dt-header-h) + 4px) !important;\n  right: auto !important;\n  bottom: auto !important;\n  width: 320px !important;\n  max-width: min(320px, calc(100vw - 20px)) !important;\n  max-height: calc(100vh - 28px) !important;\n  margin: 0 !important;\n  z-index: 450 !important;\n  box-shadow: 0 8px 28px rgba(31, 35, 41, 0.18) !important;\n  border-radius: 8px !important;\n  overflow: auto !important;\n  pointer-events: auto !important;\n  opacity: 1 !important;\n  visibility: visible !important;\n  background: #fff !important;\n  color: var(--dt-text) !important;\n  clip: auto !important;\n}\n\n/* ---------- 最左：钉钉文字导航栏（浅色渐变；仅「更多」可点，展开原生侧栏） ---------- */\n\n.dingtalk-rail {\n  position: fixed; left: 0; top: var(--dt-header-h); bottom: 0;\n  width: var(--dt-nav);\n  background: linear-gradient(180deg, #D5E0F8 0%, #DCE4F9 100%);\n  display: flex; flex-direction: column; align-items: center;\n  padding: 6px 0 8px;\n  z-index: 350;\n  font-family: var(--dt-font);\n  /* 不能 overflow:hidden：顶部组织 chip 的名称要溢出到中栏头部区 */\n  overflow: visible;\n}\n.dingtalk-rail-head {\n  width: 100%; flex-shrink: 0;\n  padding: 2px 8px 8px;\n  position: relative; z-index: 360;\n}\n.dingtalk-rail-org-chip {\n  display: flex; align-items: center; gap: 6px;\n  white-space: nowrap; cursor: pointer;\n  border-radius: 8px; padding: 2px 4px; margin-left: -4px;\n}\n.dingtalk-rail-org-chip:hover { background: rgba(255,255,255,.6); }\n.dingtalk-rail-org-chip:hover .dingtalk-rail-org-name { color: var(--dt-blue); }\n.dingtalk-rail-org-logo img { width: 100%; height: 100%; object-fit: cover; border-radius: 6px; }\n.dingtalk-rail-org-logo {\n  width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;\n  background: #4096FF; color: #fff;\n  display: grid; place-items: center; font-size: 12px; font-weight: 700;\n}\n.dingtalk-rail-org-name { font-size: 13px; font-weight: 600; color: var(--dt-text); }\n.dingtalk-rail-org-chip > svg { width: 10px; height: 10px; color: var(--dt-text-3); flex-shrink: 0; }\n/* 头像基础样式（现挂在 titlebar 左侧，类名保留以复用通知逻辑） */\n.dingtalk-rail-avatar {\n  width: 36px; height: 36px; border-radius: 8px;\n  overflow: hidden;\n  display: flex; align-items: center; justify-content: center;\n  color: #fff; font-size: 13px; font-weight: 700;\n  background: #F3A23A;\n  cursor: pointer;\n}\n.dingtalk-rail-avatar img { width: 100%; height: 100%; object-fit: cover; pointer-events: none; }\n.dingtalk-rail-avatar.is-notif-pinned {\n  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--dt-accent);\n}\n.dingtalk-rail-avatar-badge {\n  position: absolute; top: -4px; right: -6px;\n  min-width: 16px; height: 16px; padding: 0 4px;\n  background: var(--dt-danger); color: #fff;\n  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;\n  border-radius: 8px;\n  box-shadow: 0 0 0 2px #fff;\n}\n.dingtalk-rail-search { display: none !important; }\n.dingtalk-rail-items {\n  flex: 1; width: 100%; overflow: auto;\n  display: flex; flex-direction: column; align-items: center;\n  padding: 0 8px;\n}\n.dingtalk-rail-items::-webkit-scrollbar { width: 0; }\n.dingtalk-rail-item {\n  width: 100%; border: 0; background: transparent; border-radius: 10px;\n  display: flex; flex-direction: row; align-items: center; justify-content: flex-start;\n  gap: 8px;\n  padding: 9px 10px; color: var(--dt-text-2); cursor: pointer; position: relative;\n  font-size: 16px; line-height: 1; text-align: left;\n}\n.dingtalk-rail-item svg { width: 20px; height: 20px; color: #5B616C; flex-shrink: 0; }\n.dingtalk-rail-item span { white-space: nowrap; }\n.dingtalk-rail-item:hover { background: rgba(255,255,255,.65); }\n.dingtalk-rail-item.active { color: var(--dt-blue); background: #FFFFFF; box-shadow: 0 1px 4px rgba(31,35,41,.06); }\n.dingtalk-rail-item.active svg { color: var(--dt-blue); }\n.dingtalk-rail-bottom { width: 100%; flex-shrink: 0; padding: 4px 8px 0; }\n.dingtalk-theme-controls { position: relative; display: flex; flex-direction: column; gap: 1px; }\n.dingtalk-theme-toggle,\n.dingtalk-theme-options { position: relative; }\n.dingtalk-theme-toggle .dingtalk-theme-icon,\n.dingtalk-theme-options .dingtalk-theme-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }\n.dingtalk-theme-options { opacity: .82; }\n.dingtalk-theme-options:hover { opacity: 1; }\n.dingtalk-theme-menu[hidden] { display: none !important; }\n.dingtalk-theme-menu {\n  position: fixed;\n  left: calc(var(--dt-nav) + 10px);\n  bottom: 12px;\n  z-index: 1200;\n  width: 190px;\n  padding: 7px;\n  border: 1px solid var(--dt-border);\n  border-radius: 10px;\n  background: var(--dt-bg);\n  box-shadow: 0 12px 30px rgba(31, 35, 41, .18);\n  font-family: var(--dt-font);\n}\n.dingtalk-theme-menu-title { padding: 5px 8px 7px; color: var(--dt-text-3); font-size: 11px; }\n.dingtalk-theme-menu button {\n  width: 100%; height: 34px; display: flex; align-items: center; gap: 8px;\n  padding: 0 8px; border: 0; border-radius: 7px; background: transparent;\n  color: var(--dt-text-2); font: 13px var(--dt-font); text-align: left; cursor: pointer;\n}\n.dingtalk-theme-menu button:hover { background: var(--dt-hover); color: var(--dt-text); }\n.dingtalk-theme-menu button.is-active { background: var(--dt-accent-soft); color: var(--dt-accent); font-weight: 600; }\n.dingtalk-theme-menu button svg { width: 16px; height: 16px; flex: 0 0 auto; }\n.dingtalk-rail-more.is-on { color: var(--dt-blue); background: #FFFFFF; box-shadow: 0 1px 4px rgba(31,35,41,.06); }\n.dingtalk-rail-more.is-on svg { color: var(--dt-blue); }\n/* 右边缘拖拽柄：左右拉伸 rail */\n.dingtalk-rail-resizer {\n  position: fixed; top: var(--dt-header-h); bottom: 0;\n  left: calc(var(--dt-nav) - 3px); width: 6px;\n  cursor: col-resize; z-index: 400;\n  touch-action: none;\n}\n.dingtalk-rail-resizer:hover,\n.dingtalk-rail-resizer.dragging { background: rgba(26,135,255,.3); }\n/* 窄宽度 → 纯图标模式 */\n.dingtalk-rail-compact .dingtalk-rail-item { justify-content: center; padding: 8px 0; }\n.dingtalk-rail-compact .dingtalk-rail-item span { display: none; }\n.dingtalk-rail-compact .dingtalk-rail-head { padding: 2px 0 8px; display: flex; justify-content: center; }\n.dingtalk-rail-compact .dingtalk-rail-org-name,\n.dingtalk-rail-compact .dingtalk-rail-org-chip > svg { display: none; }\n.dingtalk-rail-compact .dingtalk-rail-badge { left: auto; right: 8px; }\n.dingtalk-rail-badge {\n  position: absolute; top: 3px; left: 26px; right: auto;\n  min-width: 16px; height: 16px; padding: 0 4px;\n  background: var(--dt-danger); color: #fff; border-radius: 8px;\n  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;\n}\n\n.dingtalk-nav2-cat-dot {\n  width: 10px; height: 10px; border-radius: 3px;\n  flex-shrink: 0; margin: 0 4px;\n}\n\n/* ---------- 聊天 header 头像与标题行 ---------- */\n.dingtalk-chat-head-main { display: flex; align-items: center; gap: 10px; min-width: 0; }\n.dingtalk-chat-avatar {\n  width: 28px; height: 28px; border-radius: 6px;\n  flex-shrink: 0; overflow: hidden;\n  display: flex; align-items: center; justify-content: center;\n  color: #fff; font-size: 13px; font-weight: 600;\n}\n/* ---------- 聊天头：标题行（人数 + 分类 chip） ---------- */\n.dingtalk-chat-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }\n.dingtalk-chat-count {\n  display: inline-flex; align-items: center; gap: 2px;\n  font-size: 12px; color: var(--dt-text-3); font-weight: 400; flex-shrink: 0;\n}\n.dingtalk-chat-count svg { width: 13px; height: 13px; }\n.dingtalk-chat-chips { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }\n.dingtalk-chat-chip {\n  display: inline-flex; align-items: center; gap: 3px;\n  height: 18px; padding: 0 5px; border-radius: 4px;\n  font-size: 11px; line-height: 1; white-space: nowrap;\n  color: var(--dt-blue) !important; background: var(--dt-blue-soft);\n  border: 1px solid #C9E2FF !important;\n  text-decoration: none !important; cursor: pointer;\n}\n.dingtalk-chat-chip .dingtalk-nav2-cat-dot { width: 8px; height: 8px; border-radius: 2px; margin: 0; }\n\n/* ---------- 隐藏原生主内容（三栏路由） ---------- */\n.dingtalk-im-theme.dingtalk-locked body { overflow: hidden !important; }\n.dingtalk-im-theme.dingtalk-locked #main-outlet > * {\n  visibility: hidden !important;\n  height: 0 !important;\n  overflow: hidden !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n}\n\n/* ---------- 中栏右边缘拖拽柄 ---------- */\n.dingtalk-list-resizer {\n  position: fixed; top: var(--dt-header-h); bottom: 0;\n  left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-list) - 3px); width: 6px;\n  cursor: col-resize; z-index: 400; touch-action: none;\n}\n.dingtalk-list-resizer:hover,\n.dingtalk-list-resizer.dragging { background: rgba(26,135,255,.25); }\n.dingtalk-im-theme.dingtalk-locked.dingtalk-nav2-open .dingtalk-list-resizer { left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-list) - 3px); }\n\n/* ---------- 中栏：会话列表 ---------- */\n.dingtalk-list-panel {\n  position: fixed;\n  top: var(--dt-header-h);\n  left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip));\n  width: var(--dt-list);\n  bottom: 0;\n  background: #F5F7FB;\n  border-right: 1px solid var(--dt-border);\n  display: flex;\n  flex-direction: column;\n  z-index: 200;\n  font-family: var(--dt-font);\n}\n.dingtalk-list-header {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  height: 44px;\n  padding: 0 10px;\n  flex-shrink: 0;\n  border-bottom: 1px solid transparent;\n}\n.dingtalk-list-title { display: none !important; }\n/* 消息/未读：分段控件胶囊 */\n.dingtalk-list-chips {\n  display: inline-flex; align-items: center; gap: 2px;\n  background: #E7EAF1; border-radius: 14px; padding: 2px;\n  flex-shrink: 0;\n}\n.dingtalk-chip {\n  height: 24px; padding: 0 12px; border: 0; border-radius: 12px;\n  background: transparent; color: var(--dt-text-2); font-size: 13px; cursor: pointer;\n  font-family: var(--dt-font);\n  display: inline-flex; align-items: center; gap: 3px;\n  white-space: nowrap; flex-shrink: 0;\n}\n.dingtalk-chip .n { font-weight: 600; }\n.dingtalk-chip.active { background: #FFFFFF; color: var(--dt-text); font-weight: 600; box-shadow: 0 1px 3px rgba(31,35,41,.12); }\n.dingtalk-list-actions { display: flex; gap: 6px; margin-left: auto; align-items: center; }\n.dingtalk-chip-icon {\n  width: 26px; height: 26px; border-radius: 50%; background: #E7EAF1;\n  border: 0; display: grid; place-items: center; color: var(--dt-text-2); cursor: pointer; padding: 0;\n}\n.dingtalk-chip-icon:hover { background: #DCE1EA; }\n.dingtalk-chip-icon.is-on, .dingtalk-list-nav-toggle[aria-expanded=\"true\"] { color: var(--dt-accent); background: var(--dt-accent-soft); }\n.dingtalk-chip-icon svg { width: 14px; height: 14px; }\n.dingtalk-list-nav-toggle[aria-expanded=\"true\"] { color: var(--dt-accent); background: var(--dt-accent-soft); }\n.dingtalk-list-nav {\n  display: none !important;\n  flex-wrap: wrap;\n  gap: 6px;\n  padding: 10px 12px 10px;\n  flex-shrink: 0;\n  border-bottom: 1px solid var(--dt-border);\n}\n.dingtalk-list-nav.open,\n.dingtalk-list-panel.dingtalk-list-nav-open .dingtalk-list-nav {\n  display: flex !important;\n}\n.dingtalk-list-nav a {\n  display: inline-flex; align-items: center;\n  height: 28px; padding: 0 10px;\n  border-radius: 14px;\n  font-size: 12px; line-height: 1;\n  color: var(--dt-text-2) !important;\n  text-decoration: none !important;\n  border: 1px solid var(--dt-border) !important;\n  background: var(--dt-bg);\n  transition: background 0.15s, color 0.15s, border-color 0.15s;\n}\n.dingtalk-list-nav a:hover {\n  background: var(--dt-hover);\n  color: var(--dt-text) !important;\n}\n.dingtalk-list-nav a.active {\n  background: var(--dt-accent-soft);\n  color: var(--dt-accent) !important;\n  border-color: #C2D4FF !important;\n  font-weight: 500;\n}\n.dingtalk-icon-btn {\n  width: 32px; height: 32px;\n  border: none; border-radius: 8px;\n  background: transparent; color: var(--dt-text-2);\n  cursor: pointer; display: inline-flex;\n  align-items: center; justify-content: center;\n  transition: background 0.15s;\n  padding: 0;\n}\n.dingtalk-icon-btn:hover { background: var(--dt-hover); }\n.dingtalk-icon-btn svg { width: 18px; height: 18px; }\n.dingtalk-list-body { flex: 1; overflow-y: auto; overscroll-behavior: contain; }\n.dingtalk-list-body::-webkit-scrollbar { width: 6px; }\n.dingtalk-list-body::-webkit-scrollbar-thumb { background: var(--dt-border-strong); border-radius: 3px; }\n\n.dingtalk-conv {\n  display: flex; gap: 8px;\n  padding: 7px 10px;\n  position: relative;\n  text-decoration: none !important;\n  cursor: pointer;\n  transition: background 0.15s;\n  border: none !important;\n}\n.dingtalk-conv:hover { background: var(--session-hover, var(--dt-hover)); }\n.dingtalk-conv.active { background: var(--session-active, var(--dt-active)); }\n.dingtalk-conv-avatar {\n  width: 44px; height: 44px; border-radius: 8px;\n  flex-shrink: 0; overflow: hidden;\n  display: flex; align-items: center; justify-content: center;\n  color: #fff; font-size: 15px; font-weight: 600;\n}\n/* 头像模板返回的图片通常是 96px；必须约束到头像框，否则会按原始尺寸溢出并被裁成放大的局部。 */\n.dingtalk-conv-avatar img,\n.dingtalk-chat-avatar img {\n  display: block;\n  width: 100%;\n  height: 100%;\n  max-width: 100%;\n  max-height: 100%;\n  object-fit: cover;\n}\n/* 伪装文字头像：保持圆形；实心 / 空心；字数 3～5 */\n.dingtalk-conv-avatar.is-text-avatar {\n  box-sizing: border-box;\n  padding: 3px;\n  letter-spacing: 0;\n  text-align: center;\n}\n.dingtalk-conv-avatar .dingtalk-avatar-text {\n  line-height: 1; font-weight: 700;\n  font-size: 13px;\n}\n.dingtalk-conv-avatar .dingtalk-avatar-text[data-len=\"1\"] { font-size: 14px; }\n.dingtalk-conv-avatar.is-grid-mask {\n  display: grid;\n  grid-template-columns: repeat(3, 1fr);\n  grid-template-rows: repeat(3, 1fr);\n  gap: 0;\n  background: #C9E7FF;\n  padding: 0;\n  overflow: hidden;\n}\n.dingtalk-conv-avatar.is-grid-mask > span {\n  display: flex; align-items: center; justify-content: center;\n  width: 100%; height: 100%;\n  color: #fff; font-size: 7px; font-weight: 700; line-height: 1;\n}\n.dingtalk-mask-avatar-toggle.is-on {\n  color: var(--dt-accent); background: var(--dt-accent-soft);\n}\n.dingtalk-conv-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }\n.dingtalk-conv-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }\n.dingtalk-conv-avatar.is-group {\n  display: grid;\n  grid-template-columns: repeat(3, 1fr);\n  grid-template-rows: repeat(3, 1fr);\n  gap: 0;\n  background: #C9E7FF;\n  padding: 0;\n  overflow: hidden;\n}\n.dingtalk-conv-avatar.is-group img,\n.dingtalk-conv-avatar.is-group span {\n  width: 100%; height: 100%; object-fit: cover; background: #D4E5FF;\n}\n.dingtalk-conv-title {\n  display: flex; align-items: center; gap: 6px;\n  min-width: 0; flex: 1;\n}\n.dingtalk-conv-name {\n  font-size: 14px; font-weight: 500; color: var(--dt-text);\n  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n  flex: 1; min-width: 0;\n}\n.dingtalk-conv-tag {\n  display: inline-flex; align-items: center;\n  height: 16px; padding: 0 5px; border-radius: 4px;\n  font-size: 10px; line-height: 1; white-space: nowrap; flex-shrink: 0;\n  color: #4096FF; background: #E8F3FF;\n  border: 1px solid #A8CFFF;\n}\n.dingtalk-conv-time { font-size: 12px; color: var(--dt-text-3); flex-shrink: 0; }\n.dingtalk-conv-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.dingtalk-conv-msg {\n  font-size: 13px; color: var(--dt-text-3);\n  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n}\n.dingtalk-conv-badge {\n  position: absolute; right: 12px; bottom: 12px;\n  min-width: 16px; height: 16px; padding: 0 4px;\n  background: var(--dt-danger); color: #fff;\n  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;\n  border-radius: 8px; flex-shrink: 0;\n}\n.dingtalk-list-status {\n  padding: 14px; text-align: center;\n  font-size: 12px; color: var(--dt-text-3);\n}\n\n/* ---------- 右栏：聊天详情 ---------- */\n.dingtalk-chat-panel {\n  position: fixed;\n  top: var(--dt-header-h);\n  left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip) + var(--dt-list));\n  right: 0; bottom: 0;\n  background: var(--dt-chat-bg);\n  display: flex; flex-direction: column;\n  z-index: 420;\n  font-family: var(--dt-font);\n}\n.dingtalk-chat-header {\n  height: 52px; flex-shrink: 0;\n  background: #F5F7FB;\n  border-bottom: 1px solid var(--dt-border);\n  display: flex; align-items: center;\n  justify-content: space-between;\n  padding: 0 20px; gap: 12px;\n}\n.dingtalk-chat-titles { min-width: 0; }\n.dingtalk-chat-title {\n  font-size: 16px; font-weight: 600; color: var(--dt-text);\n  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n}\n.dingtalk-chat-sub { font-size: 12px; color: var(--dt-text-3); margin-top: 1px; }\n.dingtalk-chat-actions { display: flex; gap: 4px; flex-shrink: 0; }\n.dingtalk-chat-body {\n  flex: 1; overflow-y: auto;\n  padding: 20px 24px;\n  display: flex; flex-direction: column; gap: 16px;\n  overscroll-behavior: contain;\n}\n.dingtalk-chat-body::-webkit-scrollbar { width: 6px; }\n.dingtalk-chat-body::-webkit-scrollbar-thumb { background: var(--dt-border-strong); border-radius: 3px; }\n\n.dingtalk-msg { display: flex; gap: 10px; max-width: 78%; }\n.dingtalk-msg-other { align-self: flex-start; }\n.dingtalk-msg-me { align-self: flex-end; flex-direction: row-reverse; }\n.dingtalk-msg-avatar {\n  width: 36px; height: 36px; border-radius: 8px;\n  flex-shrink: 0; overflow: hidden;\n  display: flex; align-items: center; justify-content: center;\n  color: #fff; font-size: 14px; font-weight: 600;\n}\n.dingtalk-msg-avatar img { width: 100%; height: 100%; object-fit: cover; }\n.dingtalk-chat-panel [data-user-card],\n.dingtalk-member-panel [data-user-card] { cursor: pointer; }\n.dingtalk-chat-panel [data-user-card]:focus-visible,\n.dingtalk-member-panel [data-user-card]:focus-visible {\n  outline: 2px solid var(--dt-accent);\n  outline-offset: 2px;\n}\n.dingtalk-topic-bookmark.is-bookmarked {\n  color: var(--dt-accent);\n  background: var(--dt-accent-soft);\n}\n.dingtalk-topic-bookmark.is-bookmarked svg path { fill: currentColor; }\n.dingtalk-chat-panel[data-empty=\"1\"] .dingtalk-topic-bookmark { display: none; }\n.dingtalk-msg-content { min-width: 0; display: flex; flex-direction: column; position: relative; }\n.dingtalk-msg-me .dingtalk-msg-content { align-items: flex-end; }\n.dingtalk-msg-name { font-size: 12px; color: var(--dt-text-3); margin-bottom: 4px; }\n.dingtalk-msg-me .dingtalk-msg-name { display: none; }\n.dingtalk-reply-reference {\n  display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 6px;\n  max-width: 420px; margin: 0 0 5px; padding: 5px 8px;\n  color: var(--dt-text-2) !important; background: rgba(22, 119, 255, .09);\n  border-left: 2px solid var(--dt-accent); border-radius: 3px;\n  text-align: left; text-decoration: none !important; cursor: pointer;\n}\n.dingtalk-reply-reference:hover { background: rgba(22, 119, 255, .15); }\n.dingtalk-reply-reference:focus-visible { outline: 2px solid var(--dt-accent); outline-offset: 2px; }\n.dingtalk-reply-reference svg {\n  grid-row: 1 / span 2; width: 15px; height: 15px; margin-top: 1px; color: var(--dt-accent);\n}\n.dingtalk-reply-reference-label {\n  min-width: 0; overflow: hidden; color: var(--dt-accent);\n  font-size: 11px; font-weight: 600; line-height: 16px; text-overflow: ellipsis; white-space: nowrap;\n}\n.dingtalk-reply-reference-preview {\n  min-width: 0; overflow: hidden; color: var(--dt-text-3);\n  font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap;\n}\n.dingtalk-msg.is-reply-target .dingtalk-msg-bubble {\n  outline: 2px solid var(--dt-accent); outline-offset: 3px;\n}\n.dingtalk-msg-bubble {\n  padding: 10px 14px;\n  font-size: 14px; line-height: 1.6;\n  color: var(--dt-text);\n  word-break: break-word;\n  overflow-wrap: anywhere;\n}\n.dingtalk-msg-other .dingtalk-msg-bubble {\n  background: var(--dt-bubble-other);\n  border-radius: 8px;\n  box-shadow: 0 1px 0 rgba(0,0,0,.03);\n}\n.dingtalk-msg-me .dingtalk-msg-bubble {\n  background: var(--dt-bubble-me);\n  border-radius: 8px;\n}\n.dingtalk-msg-bubble p { margin: 0 0 8px; }\n.dingtalk-msg-bubble p:last-child { margin-bottom: 0; }\n.dingtalk-msg-bubble img { max-width: 100%; border-radius: 6px; }\n.dingtalk-msg-bubble img:not(.emoji):not(.site-icon) { cursor: zoom-in; }\n.dingtalk-msg-bubble pre {\n  background: rgba(127,127,127,0.12);\n  padding: 8px 10px; border-radius: 6px;\n  overflow-x: auto; font-size: 13px;\n}\n.dingtalk-msg-bubble code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }\n.dingtalk-msg-bubble blockquote {\n  margin: 0 0 8px; padding: 4px 10px;\n  border-left: 3px solid var(--dt-accent);\n  background: rgba(51,112,255,0.06);\n  border-radius: 0 6px 6px 0;\n}\n.dingtalk-msg-bubble a { color: var(--dt-accent); }\n.dingtalk-msg-meta {\n  font-size: 11px; color: var(--dt-text-3);\n  margin-top: 4px; display: flex; gap: 8px; align-items: center;\n}\n.dingtalk-msg-time-sep {\n  align-self: center;\n  font-size: 12px; color: var(--dt-text-3);\n  padding: 2px 10px;\n}\n.dingtalk-msg-tools {\n  position: absolute; top: -14px; right: 0; z-index: 5;\n  display: flex; align-items: center; gap: 2px;\n  background: var(--dt-bg);\n  border: 1px solid var(--dt-border);\n  border-radius: 8px;\n  padding: 2px;\n  box-shadow: 0 2px 8px rgba(31, 35, 41, 0.1);\n  opacity: 0; visibility: hidden;\n  transition: opacity 0.15s ease;\n}\n.dingtalk-msg:hover .dingtalk-msg-tools { opacity: 1; visibility: visible; }\n.dingtalk-msg-me .dingtalk-msg-tools { right: auto; left: 0; }\n.dingtalk-msg-tool {\n  width: 26px; height: 26px;\n  display: flex; align-items: center; justify-content: center;\n  border: none; background: transparent; cursor: pointer;\n  border-radius: 6px; color: var(--dt-text-2);\n  padding: 0;\n}\n.dingtalk-msg-tool svg { width: 15px; height: 15px; }\n.dingtalk-msg-tool:hover { background: var(--dt-hover); color: var(--dt-accent); }\n.dingtalk-msg-tool.liked,\n.dingtalk-msg-tool.bookmarked { color: var(--dt-accent); }\n.dingtalk-msg-tool.bookmarked svg path { fill: currentColor; }\n\n.dingtalk-chat-empty, .dingtalk-chat-error, .dingtalk-chat-loading {\n  margin: auto;\n  display: flex; flex-direction: column;\n  align-items: center; gap: 10px;\n  color: var(--dt-text-3); font-size: 14px;\n  text-align: center; padding: 40px 20px;\n}\n.dingtalk-chat-empty svg, .dingtalk-chat-error svg {\n  width: 56px; height: 56px; opacity: 0.5;\n}\n.dingtalk-empty-btn {\n  margin-top: 6px;\n  border: 1px solid var(--dt-border-strong);\n  background: var(--dt-bg); color: var(--dt-text-2);\n  border-radius: 6px; height: 32px; padding: 0 14px;\n  font-size: 13px; cursor: pointer; font-family: var(--dt-font);\n}\n.dingtalk-empty-btn:hover { background: var(--dt-hover); }\n\n/* ---------- 钉钉 composer：白卡片，输入区 + 下方工具行 + 发送钮 ---------- */\n.dingtalk-composer {\n  background: transparent; border-top: none;\n  padding: 4px 12px 12px; flex-shrink: 0;\n}\n.dingtalk-composer-card {\n  background: #FFFFFF;\n  border: 1px solid var(--dt-border);\n  border-radius: 12px;\n  cursor: pointer;\n  transition: border-color 0.15s, box-shadow 0.15s;\n}\n.dingtalk-composer-card:hover {\n  border-color: #C2D4FF;\n  box-shadow: 0 2px 10px rgba(26,135,255,.08);\n}\n.dingtalk-composer-tools {\n  display: flex; align-items: center; gap: 0; padding: 0 8px 6px;\n}\n.dingtalk-composer-tools .dingtalk-icon-btn { width: 28px; height: 28px; }\n.dingtalk-composer-tools .spacer { flex: 1; }\n.dingtalk-composer-tools .hint { font-size: 11px; color: var(--dt-text-4); margin-right: 8px; }\n.dingtalk-image-input {\n  position: absolute !important;\n  width: 1px !important;\n  height: 1px !important;\n  opacity: 0 !important;\n  overflow: hidden !important;\n  pointer-events: none !important;\n}\n.dingtalk-send-btn {\n  height: 26px; padding: 0 14px; border: 0; border-radius: 5px;\n  background: #C5C9D0; color: #fff; font-size: 12px; cursor: pointer;\n  font-family: var(--dt-font);\n}\n.dingtalk-chat-tools { margin-left: auto; display: flex; gap: 2px; }\n.dingtalk-chat-tools .dingtalk-icon-btn { width: 32px; height: 32px; position: relative; }\n.dingtalk-chat-tools .dot,\n.dingtalk-composer-tools .dot {\n  position: absolute; top: 6px; right: 6px; width: 6px; height: 6px;\n  background: var(--dt-danger); border-radius: 50%;\n}\n.dingtalk-composer-tools .dingtalk-icon-btn { position: relative; }\n\n/* ---------- 输入区：钉钉外观，内容同步给后台原生 composer ---------- */\n.dingtalk-chat-compose {\n  position: relative;\n  z-index: 430;\n  flex-shrink: 0;\n  margin: 0;\n  min-height: 64px;\n  height: auto;\n  border: 0;\n  border-radius: 0;\n  background: transparent;\n  color: var(--dt-text-4);\n  display: flex; align-items: flex-start; gap: 8px;\n  padding: 10px 14px 4px;\n  cursor: text;\n  font-size: 14px;\n  font-family: var(--dt-font);\n  transition: color 0.15s;\n  pointer-events: auto !important;\n  width: 100%;\n  text-align: left;\n}\n.dingtalk-chat-compose:hover { color: var(--dt-text-1); }\n.dingtalk-chat-compose.busy { color: var(--dt-accent); }\n.dingtalk-chat-compose.error { color: var(--dt-danger); }\n.dingtalk-chat-compose svg { width: 16px; height: 16px; flex-shrink: 0; }\n.dingtalk-chat-panel[data-empty=\"1\"] .dingtalk-composer { display: none; }\n\n/* 锁定态：原生主区不要抢走点击；原生 composer 仅作为后台提交引擎 */\n.dingtalk-im-theme.dingtalk-locked #main-outlet-wrapper,\n.dingtalk-im-theme.dingtalk-locked #main-outlet {\n  pointer-events: none !important;\n}\n.dingtalk-im-theme.dingtalk-locked #reply-control:not(.open):not(.fullscreen):not(.edit-title) {\n  display: none !important;\n  pointer-events: none !important;\n  z-index: 0 !important;\n}\n.dingtalk-im-theme.dingtalk-locked #reply-control.open,\n.dingtalk-im-theme.dingtalk-locked #reply-control.edit-title,\n.dingtalk-im-theme.dingtalk-locked #reply-control.fullscreen {\n  display: block !important;\n  position: fixed !important;\n  inset: 0 auto auto -10000px !important;\n  width: 2px !important;\n  min-width: 0 !important;\n  max-width: 2px !important;\n  height: 2px !important;\n  min-height: 0 !important;\n  max-height: 2px !important;\n  overflow: hidden !important;\n  opacity: 0 !important;\n  visibility: hidden !important;\n  user-select: none !important;\n  clip-path: inset(50%) !important;\n  pointer-events: none !important;\n  box-shadow: none !important;\n}\n/* 原生编辑器可能把补全菜单挂到 body；IM 输入框不应被这些浮层打断。 */\n.dingtalk-im-theme.dingtalk-locked .autocomplete,\n.dingtalk-im-theme.dingtalk-locked .autocomplete-container,\n.dingtalk-im-theme.dingtalk-locked .d-editor-popup,\n.dingtalk-im-theme.dingtalk-locked .tag-chooser {\n  display: none !important;\n  visibility: hidden !important;\n  pointer-events: none !important;\n}\n\n/* ---------- native 模式悬浮恢复钮 ---------- */\n.dingtalk-mode-fab {\n  position: fixed; right: 20px; bottom: 20px; z-index: 10000;\n  width: 44px; height: 44px; border-radius: 50%;\n  background: #1677FF; color: #fff; border: none; cursor: pointer;\n  display: flex; align-items: center; justify-content: center;\n  box-shadow: 0 4px 14px rgba(51,112,255,0.4);\n}\n.dingtalk-mode-fab svg { width: 22px; height: 22px; }\n\n/* ---------- 聊天图片预览 ---------- */\nhtml.dingtalk-image-viewer-open,\nhtml.dingtalk-image-viewer-open body { overflow: hidden !important; }\n.dingtalk-image-viewer,\n.dingtalk-image-viewer * { box-sizing: border-box; }\n.dingtalk-image-viewer[hidden] { display: none !important; }\n.dingtalk-image-viewer {\n  position: fixed;\n  inset: 0;\n  z-index: 2147483000;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  background: rgba(10, 18, 29, .88);\n  backdrop-filter: blur(3px);\n  font-family: var(--dt-font);\n}\n.dingtalk-image-viewer-stage {\n  position: absolute;\n  inset: 70px 32px 56px;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n}\n.dingtalk-image-viewer-image {\n  display: block;\n  max-width: 100%;\n  max-height: 100%;\n  border-radius: 6px;\n  object-fit: contain;\n  box-shadow: 0 18px 60px rgba(0, 0, 0, .42);\n  transform: scale(var(--dingtalk-image-viewer-scale, 1));\n  transform-origin: center;\n  transition: transform 80ms ease-out;\n  user-select: none;\n  -webkit-user-drag: none;\n  will-change: transform;\n}\n.dingtalk-image-viewer-close {\n  position: fixed;\n  top: 20px;\n  right: 24px;\n  z-index: 2;\n  height: 40px;\n  display: inline-flex;\n  align-items: center;\n  gap: 7px;\n  padding: 0 14px;\n  border: 1px solid rgba(255, 255, 255, .28);\n  border-radius: 8px;\n  background: rgba(255, 255, 255, .13);\n  color: #FFFFFF;\n  font: 13px var(--dt-font);\n  cursor: pointer;\n}\n.dingtalk-image-viewer-close:hover,\n.dingtalk-image-viewer-close:focus-visible {\n  outline: none;\n  background: rgba(255, 255, 255, .24);\n}\n.dingtalk-image-viewer-close b { font-size: 24px; font-weight: 300; line-height: 1; }\n.dingtalk-image-viewer-zoom {\n  position: fixed;\n  top: 20px;\n  left: 24px;\n  z-index: 2;\n  height: 40px;\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  padding: 0 13px;\n  border: 1px solid rgba(255, 255, 255, .18);\n  border-radius: 8px;\n  background: rgba(0, 0, 0, .28);\n  color: rgba(255, 255, 255, .68);\n  font-size: 12px;\n  pointer-events: none;\n}\n.dingtalk-image-viewer-zoom strong {\n  min-width: 38px;\n  color: #FFFFFF;\n  font-size: 13px;\n  font-variant-numeric: tabular-nums;\n  text-align: right;\n}\n.dingtalk-image-viewer-caption {\n  position: fixed;\n  left: 24px;\n  right: 24px;\n  bottom: 18px;\n  overflow: hidden;\n  color: rgba(255, 255, 255, .78);\n  font-size: 12px;\n  text-align: center;\n  white-space: nowrap;\n  text-overflow: ellipsis;\n  pointer-events: none;\n}\n\n/* ---------- splash ---------- */\n.dingtalk-im-theme #d-splash { background: var(--dt-bg) !important; }\n.dingtalk-im-theme #d-splash .preloader-image { display: none !important; }\n.dingtalk-im-theme #d-splash .splash-logo-container {\n  width: 96px !important; height: 96px !important;\n  background-image: var(--dt-splash-logo) !important;\n  background-size: contain !important;\n  background-repeat: no-repeat !important;\n  animation: none !important;\n}\n.dingtalk-im-theme #d-splash .dots { background-color: #1677FF !important; filter: none !important; }\n\n/* ---------- 窄屏降级 ---------- */\n@media (max-width: 1280px) {\n  .dingtalk-im-theme { --dt-list: 250px; }\n}\n@media (max-width: 1000px) {\n  .dingtalk-im-theme { --dt-nav2w: 0px !important; --dt-strip: 0px !important; }\n  .dingtalk-im-theme.dingtalk-locked .dingtalk-list-panel { width: calc(100% - var(--dt-nav)); left: var(--dt-nav); }\n  .dingtalk-im-theme.dingtalk-locked.dingtalk-topic-open .dingtalk-list-panel { display: none; }\n  .dingtalk-im-theme.dingtalk-locked:not(.dingtalk-topic-open) .dingtalk-chat-panel { display: none; }\n  .dingtalk-im-theme.dingtalk-locked .dingtalk-chat-panel { left: var(--dt-nav); }\n  .dingtalk-image-viewer-stage { inset: 68px 12px 44px; }\n  .dingtalk-image-viewer-close { top: 14px; right: 14px; }\n  .dingtalk-image-viewer-zoom { top: 14px; left: 14px; }\n}\n\n/* 钉钉经典桌面端视觉层。交互逻辑与 Discourse 数据层保持独立。 */\n\n.dingtalk-im-theme {\n  --dt-blue: #1677FF;\n  --dt-blue-hover: #0958D9;\n  --dt-blue-soft: #E6F4FF;\n  --dt-blue-chip: #BAE0FF;\n  --dt-title: #171B23;\n  --dt-accent: #1677FF;\n  --dt-accent-soft: #E6F4FF;\n  --dt-nav2-bg: #FFFFFF;\n  --dt-nav2-border: #E5E7EB;\n  --dt-text: #171B23;\n  --dt-text-2: #484B51;\n  --dt-text-3: #8A8F99;\n  --dt-text-4: #B0B4BE;\n  --dt-bg: #FFFFFF;\n  --dt-chat-bg: #F5F6F7;\n  --dt-hover: #F2F3F5;\n  --dt-active: #E6F4FF;\n  --dt-bubble-other: #FFFFFF;\n  --dt-bubble-me: #DCEEFF;\n  --dt-border: #E5E7EB;\n  --dt-border-strong: #D5D8DE;\n  --dt-danger: #FF4D4F;\n  --dt-rail-bg: #F5F6F7;\n  --dt-nav: 54px;\n  --dt-list: 256px;\n  --dt-header-h: 0px;\n  --dt-font: \"PingFang SC\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", sans-serif;\n  --radius: 8px;\n}\n\n/* 浅色图标 rail */\n.dingtalk-rail {\n  top: 0;\n  padding: 14px 0 8px;\n  overflow: hidden;\n  background: #F5F6F7;\n  border-right: 1px solid #E5E7EB;\n}\n.dingtalk-rail-head {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 11px;\n  width: 100%;\n  padding: 0 0 8px;\n}\n.dingtalk-rail-head .me-chip {\n  position: relative;\n  width: 38px;\n  height: 38px;\n  flex: 0 0 auto;\n}\n.dingtalk-rail .dingtalk-rail-avatar {\n  width: 38px;\n  height: 38px;\n  border-radius: 8px;\n  background: #1677FF;\n  box-shadow: none;\n}\n.dingtalk-rail .dingtalk-rail-avatar.is-notif-pinned {\n  box-shadow: 0 0 0 2px #F5F6F7, 0 0 0 4px #1677FF;\n}\n.dingtalk-rail .dingtalk-rail-avatar-badge {\n  top: -7px;\n  right: -9px;\n  box-shadow: 0 0 0 2px #F5F6F7;\n}\n.dingtalk-rail-org-chip {\n  width: 32px;\n  height: 32px;\n  justify-content: center;\n  margin: 0;\n  padding: 0;\n  border-radius: 6px;\n  background: rgba(22, 119, 255, .08);\n}\n.dingtalk-rail-org-chip:hover { background: rgba(22, 119, 255, .14); }\n.dingtalk-rail-org-logo {\n  width: 26px;\n  height: 26px;\n  border-radius: 6px;\n  background: #1677FF;\n  font-size: 10px;\n}\n.dingtalk-rail-org-name,\n.dingtalk-rail-org-chip > svg { display: none; }\n.dingtalk-rail-items {\n  gap: 2px;\n  padding: 4px 5px;\n  overflow-x: hidden;\n}\n.dingtalk-rail-item {\n  height: 52px;\n  flex: 0 0 52px;\n  flex-direction: column;\n  justify-content: center;\n  gap: 3px;\n  padding: 5px 2px;\n  border-radius: 4px;\n  color: #AEB2B9;\n  font-size: 10px;\n  line-height: 1.15;\n  text-align: center;\n}\n.dingtalk-rail-item svg {\n  width: 21px;\n  height: 21px;\n  color: #B9BDC4;\n}\n.dingtalk-rail-item:hover { background: rgba(22, 119, 255, .08); }\n.dingtalk-rail-item.active,\n.dingtalk-rail-more.is-on {\n  color: #1677FF;\n  background: #E6F4FF;\n  box-shadow: none;\n}\n.dingtalk-rail-item.active svg,\n.dingtalk-rail-more.is-on svg { color: #1677FF; }\n.dingtalk-rail-item.active::before {\n  content: \"\";\n  position: absolute;\n  left: -5px;\n  top: 14px;\n  width: 3px;\n  height: 24px;\n  border-radius: 0 2px 2px 0;\n  background: #1677FF;\n}\n.dingtalk-rail-bottom { padding: 3px 5px 0; }\n.dingtalk-rail-badge {\n  top: 2px;\n  left: auto;\n  right: 3px;\n  box-shadow: 0 0 0 2px #F5F6F7;\n}\n.dingtalk-rail-resizer { display: none !important; }\n\n/* 通知浮层从头像右侧展开 */\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {\n  left: 62px !important;\n  top: 10px !important;\n  border: 1px solid #E1E1E1 !important;\n  border-radius: 6px !important;\n  box-shadow: 0 10px 32px rgba(0, 0, 0, .2) !important;\n}\n\n/* 会话栏 */\n.dingtalk-list-panel {\n  top: 0;\n  background: #F2F2F2;\n  border-right-color: #D5D5D5;\n}\n.dingtalk-list-search {\n  height: 60px;\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 12px 10px 8px;\n  flex: 0 0 60px;\n}\n.dingtalk-list-search form {\n  height: 30px;\n  min-width: 0;\n  flex: 1;\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  padding: 0 9px;\n  border-radius: 4px;\n  background: #E2E2E2;\n  color: #8B8B8B;\n}\n.dingtalk-list-search form:focus-within {\n  background: #FFFFFF;\n  box-shadow: inset 0 0 0 1px #AFCDF5;\n}\n.dingtalk-list-search svg { width: 15px; height: 15px; flex: 0 0 auto; }\n.dingtalk-list-search input {\n  width: 100%;\n  height: 100%;\n  padding: 0;\n  border: 0;\n  outline: 0;\n  background: transparent;\n  color: #202020;\n  font: 12px var(--dt-font);\n}\n.dingtalk-list-search input::placeholder { color: #8C8C8C; }\n.dingtalk-list-add {\n  width: 30px;\n  height: 30px;\n  display: grid;\n  place-items: center;\n  flex: 0 0 auto;\n  padding: 0;\n  border: 0;\n  border-radius: 4px;\n  background: #DFDFDF;\n  color: #555;\n  cursor: pointer;\n}\n.dingtalk-list-add:hover { background: #D4D4D4; }\n.dingtalk-list-add svg { width: 17px; height: 17px; }\n.dingtalk-list-header {\n  height: 40px;\n  padding: 0 10px;\n  border-bottom: 1px solid #E2E2E2;\n}\n.dingtalk-list-chips {\n  gap: 16px;\n  padding: 0;\n  background: transparent;\n  border-radius: 0;\n}\n.dingtalk-chip {\n  position: relative;\n  height: 39px;\n  padding: 0 2px;\n  border-radius: 0;\n  color: #707070;\n}\n.dingtalk-chip.active {\n  color: #191919;\n  background: transparent;\n  box-shadow: none;\n}\n.dingtalk-chip.active::after {\n  content: \"\";\n  position: absolute;\n  left: 5px;\n  right: 5px;\n  bottom: 0;\n  height: 2px;\n  background: #1677FF;\n}\n.dingtalk-chip-icon { background: transparent; border-radius: 4px; }\n.dingtalk-chip-icon:hover { background: #E3E3E3; }\n.dingtalk-conv {\n  min-height: 62px;\n  gap: 10px;\n  padding: 9px 11px;\n}\n.dingtalk-conv:hover { background: #E5E5E5; }\n.dingtalk-conv.active { background: #D5D5D5; }\n.dingtalk-conv-avatar {\n  width: 42px;\n  height: 42px;\n  border-radius: 4px;\n}\n.dingtalk-conv-avatar.is-group,\n.dingtalk-conv-avatar.is-grid-mask { gap: 1px; padding: 1px; background: #FFFFFF; }\n.dingtalk-conv-info { justify-content: center; gap: 5px; }\n.dingtalk-conv-name { font-size: 13px; font-weight: 400; }\n.dingtalk-conv-msg,\n.dingtalk-conv-time { font-size: 11px; }\n.dingtalk-conv-tag {\n  color: #1677FF;\n  background: #E8F2FF;\n  border-color: #BDD8FA;\n}\n\n/* 聊天区 */\n.dingtalk-chat-panel { top: 0; background: #F5F5F5; }\n.dingtalk-chat-header {\n  height: 62px;\n  padding: 0 22px;\n  background: #F5F5F5;\n  border-bottom-color: #E2E2E2;\n}\n.dingtalk-chat-title { font-size: 15px; font-weight: 500; }\n.dingtalk-chat-sub { color: #999; }\n.dingtalk-chat-avatar { border-radius: 4px; }\n.dingtalk-chat-body { padding: 22px 30px; gap: 18px; }\n.dingtalk-msg { max-width: min(76%, 820px); gap: 11px; }\n.dingtalk-msg-avatar {\n  width: 38px;\n  height: 38px;\n  border-radius: 4px;\n}\n.dingtalk-msg-name { margin-bottom: 5px; color: #999; }\n.dingtalk-msg-bubble {\n  position: relative;\n  padding: 9px 12px;\n  border-radius: 4px !important;\n  font-size: 14px;\n  line-height: 1.62;\n  box-shadow: none !important;\n}\n.dingtalk-msg-other .dingtalk-msg-bubble::before,\n.dingtalk-msg-me .dingtalk-msg-bubble::before {\n  content: \"\";\n  position: absolute;\n  top: 12px;\n  width: 0;\n  height: 0;\n  border-top: 6px solid transparent;\n  border-bottom: 6px solid transparent;\n}\n.dingtalk-msg-other .dingtalk-msg-bubble::before {\n  left: -7px;\n  border-right: 8px solid #FFFFFF;\n}\n.dingtalk-msg-me .dingtalk-msg-bubble::before {\n  right: -7px;\n  border-left: 8px solid #1677FF;\n}\n.dingtalk-msg-bubble blockquote {\n  border-left-color: #1677FF;\n  background: rgba(38, 126, 240, .06);\n}\n.dingtalk-msg-meta { color: #AAA; }\n.dingtalk-msg-tools { border-radius: 4px; }\n\n/* 钉钉底部编辑区 */\n.dingtalk-composer {\n  min-height: 142px;\n  padding: 0;\n  background: #FFFFFF;\n  border-top: 1px solid #DFDFDF;\n}\n.dingtalk-composer-card {\n  min-height: 141px;\n  display: flex;\n  flex-direction: column;\n  border: 0;\n  border-radius: 0;\n  background: #FFFFFF;\n}\n.dingtalk-composer-card:hover { border: 0; box-shadow: none; }\n.dingtalk-chat-compose {\n  order: 2;\n  min-height: 82px;\n  padding: 7px 18px;\n  color: #B1B1B1;\n}\n.dingtalk-composer-tools {\n  order: 1;\n  padding: 7px 13px 0;\n}\n.dingtalk-send-btn {\n  order: 3;\n  align-self: flex-end;\n  margin: auto 18px 12px 0;\n  height: 28px;\n  padding: 0 18px;\n  color: #777;\n  background: #F0F0F0;\n  border: 1px solid #DEDEDE;\n}\n.dingtalk-mode-fab {\n  background: #1677FF;\n  border-radius: 6px;\n  box-shadow: 0 5px 18px rgba(38, 126, 240, .32);\n}\n.dingtalk-im-theme #d-splash .dots { background-color: #1677FF !important; }\n\n@media (max-width: 1280px) {\n  .dingtalk-im-theme { --dt-list: 280px; }\n}\n@media (max-width: 1000px) {\n  .dingtalk-im-theme.dingtalk-locked .dingtalk-chat-panel { left: var(--dt-nav); }\n}\n\n/* 钉钉 7.x：以 2026 年桌面客户端展开导航版为视觉基准。 */\n\n.dingtalk-im-theme {\n  --dt-blue: #1677FF;\n  --dt-blue-hover: #0958D9;\n  --dt-blue-soft: #E6F4FF;\n  --dt-accent: #1677FF;\n  --dt-accent-soft: #E6F4FF;\n  --dt-text: #171B23;\n  --dt-text-2: #484B51;\n  --dt-text-3: #8A8F99;\n  --dt-text-4: #B0B4BE;\n  --dt-chat-bg: #F5F6F7;\n  --dt-hover: #F2F3F5;\n  --dt-active: #E6F4FF;\n  --dt-bubble-other: #FFFFFF;\n  --dt-bubble-me: #DCEEFF;\n  --dt-border: #E5E7EB;\n  --dt-border-strong: #D5D8DE;\n  --dt-rail-bg: #F5F6F7;\n  --dt-nav: 54px;\n  --dt-list: 256px;\n  --dt-members: 192px;\n  --dt-font: \"PingFang SC\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Helvetica Neue\", -apple-system, sans-serif;\n}\n\n/* 左侧窄图标导航（钉钉 7.x：浅灰底、图标居中） */\n.dingtalk-rail {\n  top: 0;\n  padding: 10px 0 8px;\n  align-items: center;\n  overflow: hidden;\n  background: #F5F6F7;\n  border-right: 1px solid #E5E7EB;\n  color: #484B51;\n}\n.dingtalk-rail-head {\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  gap: 0;\n  padding: 2px 0 10px;\n  flex: 0 0 auto;\n}\n.dingtalk-rail-head .me-chip { width: 34px; height: 34px; flex: 0 0 34px; }\n.dingtalk-rail .dingtalk-rail-avatar {\n  width: 34px;\n  height: 34px;\n  border-radius: 8px;\n  font-size: 12px;\n}\n.dingtalk-current-user-name {\n  display: none;\n}\n.dingtalk-rail-org-chip[hidden] { display: none !important; }\n.dingtalk-rail-items {\n  flex: 0 0 auto;\n  width: 100%;\n  gap: 2px;\n  padding: 2px 0 8px;\n  overflow: visible;\n}\n.dingtalk-rail-item {\n  width: 38px;\n  height: 38px;\n  min-height: 38px;\n  flex: 0 0 38px;\n  flex-direction: column;\n  justify-content: center;\n  gap: 0;\n  padding: 0;\n  margin: 0 auto;\n  border-radius: 10px;\n  color: #5F6570;\n  font-size: 0;\n  line-height: 1;\n  text-align: center;\n}\n.dingtalk-rail-item > span { display: none; }\n.dingtalk-rail-item svg { width: 21px; height: 21px; color: #7A8190; }\n.dingtalk-rail-item:hover { background: rgba(22, 119, 255, .08); }\n.dingtalk-rail-item.active,\n.dingtalk-rail-more.is-on {\n  color: #1677FF;\n  background: #E6F4FF;\n  box-shadow: none;\n}\n.dingtalk-rail-item.active svg,\n.dingtalk-rail-more.is-on svg { color: #1677FF; }\n.dingtalk-rail-item.active::before { display: none; }\n.dingtalk-rail-badge {\n  top: 0;\n  left: 26px;\n  right: auto;\n  height: 16px;\n  min-width: 16px;\n  line-height: 16px;\n  border-radius: 8px;\n  border: 2px solid #F5F6F7;\n  box-shadow: none;\n  background-clip: padding-box;\n}\n.dingtalk-rail-dot {\n  position: absolute;\n  right: 5px;\n  top: 5px;\n  width: 7px;\n  height: 7px;\n  border-radius: 50%;\n  background: #FF574F;\n}\n/* 窄图标栏：会话分组行收起（分组筛选在会话列表顶部 chips 保留） */\n.dingtalk-rail-groups { display: none; }\n.dingtalk-rail-bottom { padding: 4px 0 6px; display: flex; justify-content: center; }\n.dingtalk-rail-bottom .dingtalk-rail-item { color: #5F6570; }\n/* 钉钉 7.x rail 固定宽度：禁用拖宽 */\n.dingtalk-rail-resizer { display: none !important; }\n/* 原生“更多”菜单以内联浮层挂在侧栏中，必须覆盖侧栏的透明背景重置。 */\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content {\n  z-index: 1200 !important;\n  isolation: isolate;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content .fk-d-menu__inner-content,\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content > .dropdown-menu {\n  min-width: 210px;\n  overflow: hidden;\n  background-color: #FFFFFF !important;\n  border-color: #D6DEE8 !important;\n  box-shadow: 0 8px 24px rgba(44, 71, 105, .18) !important;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu {\n  display: flex !important;\n  flex-direction: column !important;\n  width: 100%;\n  margin: 0 !important;\n  background-color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu__item {\n  position: relative !important;\n  display: flex !important;\n  min-height: 32px !important;\n  flex: 0 0 auto !important;\n}\nhtml.dingtalk-im-theme body .sidebar-wrapper .sidebar-more-section-content .sidebar-section-link {\n  position: relative !important;\n  display: flex !important;\n  min-height: 32px !important;\n  align-items: center !important;\n}\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,\n.dingtalk-im-theme.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {\n  left: calc(var(--dt-nav) + 8px) !important;\n  top: 10px !important;\n}\n\n/* 会话列表 */\n.dingtalk-list-panel {\n  top: 0;\n  background: #F4F7FB;\n  border-right-color: #D6DEE8;\n}\n.dingtalk-list-search {\n  height: 62px;\n  flex: 0 0 62px;\n  padding: 14px 16px 10px;\n  gap: 8px;\n}\n.dingtalk-list-search form {\n  height: 34px;\n  padding: 0 11px;\n  margin: 0 !important;\n  border: 0 !important;\n  border-radius: 7px;\n  background: #E5EAF0;\n  box-shadow: none;\n  box-sizing: border-box;\n}\n.dingtalk-list-search form:focus-within {\n  background: #FFFFFF;\n  box-shadow: inset 0 0 0 1px #A9C9F6;\n}\n.dingtalk-list-search form > input[type=\"search\"] {\n  appearance: none !important;\n  -webkit-appearance: none !important;\n  display: block;\n  min-width: 0 !important;\n  width: 100% !important;\n  height: 100% !important;\n  margin: 0 !important;\n  padding: 0 !important;\n  border: 0 !important;\n  border-radius: 0 !important;\n  outline: 0 !important;\n  background: transparent !important;\n  box-shadow: none !important;\n  color: #26384E !important;\n  font-family: var(--dt-font) !important;\n  font-size: 13px !important;\n  font-weight: 400 !important;\n  line-height: normal !important;\n}\n.dingtalk-list-search form > input[type=\"search\"]::-webkit-search-decoration,\n.dingtalk-list-search form > input[type=\"search\"]::-webkit-search-cancel-button {\n  display: none !important;\n  appearance: none !important;\n  -webkit-appearance: none !important;\n}\n.dingtalk-list-add {\n  width: 34px;\n  height: 34px;\n  border-radius: 7px;\n  background: #E5EAF0;\n}\n.dingtalk-list-header { display: none !important; }\n.dingtalk-list-nav {\n  position: absolute;\n  top: 58px;\n  left: 10px;\n  right: 10px;\n  z-index: 5;\n  border: 1px solid #DCE3EC;\n  border-radius: 8px;\n  background: #FFFFFF;\n  box-shadow: 0 8px 24px rgba(44, 71, 105, .16);\n}\n.dingtalk-conv {\n  min-height: 62px;\n  gap: 10px;\n  padding: 8px 13px;\n  border-radius: 0;\n}\n.dingtalk-conv:hover { background: #E8EEF6; }\n.dingtalk-conv.active { background: #4B8FF7; }\n.dingtalk-conv-avatar { width: 42px; height: 42px; border-radius: 6px; }\n.dingtalk-conv-info { justify-content: center; gap: 4px; }\n.dingtalk-conv-name { color: #1B2A3B; font-size: 13px; font-weight: 500; }\n.dingtalk-conv-msg,\n.dingtalk-conv-time { color: #8A98AA; font-size: 11px; }\n.dingtalk-conv.active .dingtalk-conv-name,\n.dingtalk-conv.active .dingtalk-conv-msg,\n.dingtalk-conv.active .dingtalk-conv-time { color: #FFFFFF !important; }\n.dingtalk-conv.active .dingtalk-conv-tag {\n  color: #FFFFFF;\n  border-color: rgba(255,255,255,.45);\n  background: rgba(255,255,255,.18);\n}\n.dingtalk-conv-tag {\n  color: #2C79E9;\n  border-color: #B8D5FA;\n  background: #E8F2FF;\n}\n.dingtalk-list-resizer { top: 0; }\n\n/* 聊天主区 */\n.dingtalk-chat-panel {\n  top: 0;\n  right: 0;\n  background: #F1F4F8;\n  transition: right .16s ease;\n}\n.dingtalk-im-theme.dingtalk-members-open .dingtalk-chat-panel { right: var(--dt-members); }\n.dingtalk-chat-header {\n  height: 80px;\n  padding: 0 17px;\n  background: #FFFFFF;\n  border-bottom-color: #DCE3EB;\n}\n.dingtalk-chat-avatar { display: none !important; }\n.dingtalk-chat-title { color: #111827; font-size: 17px; font-weight: 700; }\n.dingtalk-chat-sub { margin-top: 4px; color: #75849A; font-size: 11px; }\n.dingtalk-chat-title-row { gap: 7px; }\n.dingtalk-chat-count { color: #8795A7; }\n.dingtalk-chat-chip { border-radius: 3px; }\n.dingtalk-chat-tools { gap: 1px; }\n.dingtalk-chat-body {\n  padding: 18px 17px 24px;\n  gap: 15px;\n  background-color: #F1F4F8;\n  background-image: none;\n  background-repeat: repeat;\n  background-position: 0 0;\n  background-size: 300px 160px;\n}\n.dingtalk-watermark-settings.is-on {\n  color: #1677FF;\n  background: #E3EFFF;\n}\n.dingtalk-watermark-panel[hidden] { display: none !important; }\n.dingtalk-watermark-panel {\n  position: absolute;\n  top: 66px;\n  right: 16px;\n  z-index: 500;\n  width: 310px;\n  padding: 16px;\n  border: 1px solid #D6DEE8;\n  border-radius: 10px;\n  background: #FFFFFF;\n  box-shadow: 0 12px 34px rgba(36, 58, 86, .18);\n  color: #25364B;\n  font: 13px var(--dt-font);\n}\n.dingtalk-watermark-head,\n.dingtalk-watermark-switch-row,\n.dingtalk-watermark-actions {\n  display: flex;\n  align-items: center;\n}\n.dingtalk-watermark-head { justify-content: space-between; margin-bottom: 14px; }\n.dingtalk-watermark-head strong { color: #172033; font-size: 15px; }\n.dingtalk-watermark-close {\n  width: 26px;\n  height: 26px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: #7D8B9D;\n  font-size: 20px;\n  line-height: 24px;\n  cursor: pointer;\n}\n.dingtalk-watermark-close:hover { background: #EEF3F8; }\n.dingtalk-watermark-switch-row {\n  justify-content: space-between;\n  margin-bottom: 14px;\n  cursor: pointer;\n}\n.dingtalk-watermark-switch {\n  position: relative;\n  width: 38px;\n  height: 22px;\n  flex: 0 0 38px;\n}\n.dingtalk-watermark-switch input {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  opacity: 0;\n}\n.dingtalk-watermark-switch i {\n  position: absolute;\n  inset: 0;\n  border-radius: 12px;\n  background: #C5CED9;\n  transition: background .16s ease;\n}\n.dingtalk-watermark-switch i::after {\n  content: \"\";\n  position: absolute;\n  top: 3px;\n  left: 3px;\n  width: 16px;\n  height: 16px;\n  border-radius: 50%;\n  background: #FFFFFF;\n  box-shadow: 0 1px 3px rgba(35, 52, 72, .24);\n  transition: transform .16s ease;\n}\n.dingtalk-watermark-switch input:checked + i { background: #1677FF; }\n.dingtalk-watermark-switch input:checked + i::after { transform: translateX(16px); }\n.dingtalk-watermark-switch input:focus-visible + i { outline: 2px solid #9CC5FF; outline-offset: 2px; }\n.dingtalk-watermark-field { display: block; }\n.dingtalk-watermark-field > span { display: block; margin-bottom: 7px; color: #536378; }\n.dingtalk-watermark-text {\n  width: 100%;\n  height: 36px;\n  padding: 0 10px;\n  border: 1px solid #C9D3DF;\n  border-radius: 6px;\n  outline: none;\n  background: #FFFFFF;\n  color: #172033;\n  font: 13px var(--dt-font);\n  box-sizing: border-box;\n}\n.dingtalk-watermark-text:focus { border-color: #1677FF; box-shadow: 0 0 0 2px rgba(22, 119, 255,.13); }\n.dingtalk-watermark-hint { margin-top: 7px; color: #8B98AA; font-size: 11px; line-height: 1.5; }\n.dingtalk-watermark-error { min-height: 18px; margin-top: 5px; color: #D84C4C; font-size: 11px; }\n.dingtalk-watermark-actions { justify-content: flex-end; gap: 8px; margin-top: 8px; }\n.dingtalk-watermark-actions button {\n  min-width: 64px;\n  height: 32px;\n  border: 1px solid #CCD6E2;\n  border-radius: 6px;\n  background: #FFFFFF;\n  color: #526175;\n  font: 13px var(--dt-font);\n  cursor: pointer;\n}\n.dingtalk-watermark-actions .dingtalk-watermark-save {\n  border-color: #1677FF;\n  background: #1677FF;\n  color: #FFFFFF;\n}\n.dingtalk-watermark-actions .dingtalk-watermark-save:hover { background: #2F78E8; }\n.dingtalk-msg { max-width: 82%; gap: 9px; }\n.dingtalk-msg-avatar { width: 34px; height: 34px; border-radius: 5px; }\n.dingtalk-msg-name { color: #7F8EA2; font-size: 11px; }\n.dingtalk-msg-bubble {\n  padding: 8px 11px;\n  border-radius: 5px !important;\n  font-size: 13px;\n  line-height: 1.55;\n}\n.dingtalk-msg-other .dingtalk-msg-bubble { background: #E4E7EC; }\n.dingtalk-msg-me .dingtalk-msg-bubble { background: #BDE4FF; }\n.dingtalk-msg-other .dingtalk-msg-bubble::before { border-right-color: #E4E7EC; }\n.dingtalk-msg-me .dingtalk-msg-bubble::before { border-left-color: #BDE4FF; }\n.dingtalk-msg-meta { color: #9AA7B8; }\n.dingtalk-msg-time-sep { color: #94A2B4; }\n.dingtalk-pinned-banner {\n  min-height: 58px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  margin: 6px 5px 0;\n  padding: 7px 12px;\n  flex: 0 0 auto;\n  border: 1px solid #BFD9FA;\n  border-radius: 5px;\n  background: #DDEEFF;\n  color: #3D536D;\n  font-size: 12px;\n}\n.dingtalk-pinned-avatar {\n  width: 30px;\n  height: 30px;\n  display: grid;\n  place-items: center;\n  flex: 0 0 30px;\n  border-radius: 4px;\n  background: #1677FF;\n  color: #FFFFFF;\n  font-weight: 700;\n}\n.dingtalk-pinned-content { min-width: 0; display: flex; flex-direction: column; gap: 3px; }\n.dingtalk-pinned-content b { color: #38516D; font-weight: 500; }\n.dingtalk-pinned-content span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.dingtalk-pinned-close { margin-left: auto; border: 0; background: transparent; color: #8291A4; cursor: pointer; }\n.dingtalk-composer {\n  min-height: 174px;\n  padding: 0 16px 13px;\n  background: #F1F4F8;\n  border-top: 0;\n}\n.dingtalk-composer-card {\n  min-height: 160px;\n  position: relative;\n  border: 1px solid #D6DEE8;\n  border-radius: 8px;\n  background: #FFFFFF;\n  box-shadow: 0 1px 2px rgba(34,55,80,.03);\n  cursor: text;\n}\n.dingtalk-composer-card:hover { border: 1px solid #B8D0EF; box-shadow: none; }\n.dingtalk-composer-tools { padding: 9px 10px 1px; }\ntextarea.dingtalk-chat-compose {\n  order: 3;\n  display: block;\n  box-sizing: border-box;\n  min-height: 96px;\n  max-height: 180px;\n  padding: 8px 12px 12px;\n  resize: none;\n  overflow-y: auto;\n  outline: 0;\n  color: #1F2D3D;\n  line-height: 1.55;\n  cursor: text;\n}\ntextarea.dingtalk-chat-compose::placeholder { color: #A8B0BC; opacity: 1; }\ntextarea.dingtalk-chat-compose:focus { color: #1F2D3D; }\n.dingtalk-compose-status {\n  min-width: 0;\n  margin-left: 6px;\n  overflow: hidden;\n  color: #8795A8;\n  font-size: 11px;\n  white-space: nowrap;\n  text-overflow: ellipsis;\n}\n.dingtalk-compose-status.busy { color: #1677FF; }\n.dingtalk-compose-status.error { color: #E45C5C; }\n.dingtalk-compose-status.success { color: #31A05D; }\n.dingtalk-reply-target {\n  order: 2;\n  min-height: 26px;\n  margin: 4px 12px 0;\n  padding: 4px 8px;\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  border-left: 2px solid #1677FF;\n  background: #F3F7FC;\n  color: #65758A;\n  font-size: 11px;\n}\n.dingtalk-reply-target[hidden] { display: none !important; }\n.dingtalk-reply-target span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n.dingtalk-reply-cancel {\n  margin-left: auto;\n  padding: 0 2px;\n  border: 0;\n  background: transparent;\n  color: #8795A8;\n  cursor: pointer;\n}\n.dingtalk-send-btn {\n  margin: 0 4px 0 8px;\n  align-self: center;\n  color: #A8B0BC;\n  background: transparent;\n  border: 0;\n  cursor: default;\n}\n.dingtalk-send-btn:not(:disabled) { color: #1677FF; cursor: pointer; }\n.dingtalk-send-btn:not(:disabled):hover { background: #EEF5FF; }\n\n/* 本人消息编辑弹窗。 */\n.dingtalk-edit-dialog,\n.dingtalk-edit-dialog * { box-sizing: border-box; }\n.dingtalk-edit-dialog[hidden] { display: none !important; }\n.dingtalk-edit-dialog {\n  position: fixed;\n  inset: 0;\n  z-index: 12000;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 20px;\n  background: rgba(24, 35, 49, .42);\n  font-family: var(--dt-font);\n}\n.dingtalk-edit-dialog-card {\n  width: min(560px, calc(100vw - 32px));\n  max-height: calc(100vh - 40px);\n  display: flex;\n  flex-direction: column;\n  padding: 18px;\n  border: 1px solid #D6DEE8;\n  border-radius: 10px;\n  background: #FFFFFF;\n  box-shadow: 0 18px 50px rgba(30, 48, 71, .24);\n  color: #172033;\n}\n.dingtalk-edit-dialog-head,\n.dingtalk-edit-dialog-actions {\n  display: flex;\n  align-items: center;\n}\n.dingtalk-edit-dialog-head { justify-content: space-between; margin-bottom: 12px; }\n.dingtalk-edit-dialog-title { font-size: 16px; font-weight: 600; }\n.dingtalk-edit-dialog-close {\n  width: 28px;\n  height: 28px;\n  padding: 0;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: #7D8B9D;\n  font-size: 21px;\n  line-height: 26px;\n  cursor: pointer;\n}\n.dingtalk-edit-dialog-close:hover { background: #EEF3F8; }\n.dingtalk-edit-input {\n  width: 100%;\n  min-height: 180px;\n  max-height: 55vh;\n  padding: 11px 12px;\n  resize: vertical;\n  border: 1px solid #C9D3DF;\n  border-radius: 7px;\n  outline: 0;\n  background: #FFFFFF;\n  color: #172033;\n  font: 14px/1.6 var(--dt-font);\n}\n.dingtalk-edit-input:focus { border-color: #1677FF; box-shadow: 0 0 0 2px rgba(22, 119, 255,.13); }\n.dingtalk-edit-status { min-height: 20px; padding-top: 6px; color: #8795A8; font-size: 12px; }\n.dingtalk-edit-status.error { color: #D84C4C; }\n.dingtalk-edit-status.busy { color: #1677FF; }\n.dingtalk-edit-status.success { color: #07A35A; }\n.dingtalk-edit-dialog-actions { justify-content: flex-end; gap: 8px; }\n.dingtalk-edit-dialog-actions button {\n  min-width: 68px;\n  height: 32px;\n  border: 1px solid #CCD6E2;\n  border-radius: 6px;\n  background: #FFFFFF;\n  color: #526175;\n  font: 13px var(--dt-font);\n  cursor: pointer;\n}\n.dingtalk-edit-dialog-actions .dingtalk-edit-save {\n  border-color: #1677FF;\n  background: #1677FF;\n  color: #FFFFFF;\n}\n.dingtalk-edit-dialog-actions .dingtalk-edit-save:disabled { opacity: .5; cursor: default; }\n\n/* 最终兜底：后续响应式规则也不能把后台原生编辑器带回屏幕。 */\n.dingtalk-im-theme.dingtalk-locked #reply-control.open,\n.dingtalk-im-theme.dingtalk-locked #reply-control.edit-title,\n.dingtalk-im-theme.dingtalk-locked #reply-control.fullscreen {\n  inset: 0 auto auto -10000px !important;\n  right: auto !important;\n  width: 2px !important;\n  height: 2px !important;\n  opacity: 0 !important;\n  visibility: hidden !important;\n  clip-path: inset(50%) !important;\n  pointer-events: none !important;\n}\n\n/* 右侧群成员栏 */\n.dingtalk-member-panel {\n  position: fixed;\n  top: 0;\n  right: 0;\n  bottom: 0;\n  width: var(--dt-members);\n  z-index: 421;\n  display: flex;\n  flex-direction: column;\n  background: #FFFFFF;\n  border-left: 1px solid #D8E0E9;\n  font-family: var(--dt-font);\n}\n.dingtalk-member-header {\n  height: 80px;\n  display: flex;\n  align-items: flex-end;\n  justify-content: space-between;\n  padding: 0 12px 10px;\n  flex: 0 0 80px;\n  border-bottom: 1px solid #E2E7ED;\n  color: #536378;\n  font-size: 12px;\n}\n.dingtalk-member-header b { font-weight: 400; }\n.dingtalk-member-actions { display: flex; gap: 8px; color: #697B92; }\n.dingtalk-member-actions svg { width: 14px; height: 14px; }\n.dingtalk-member-body { flex: 1; overflow-y: auto; padding: 8px 10px 18px; }\n.dingtalk-member-section + .dingtalk-member-section { margin-top: 10px; }\n.dingtalk-member-section-title { padding: 4px 0 6px; color: #D99016; font-size: 11px; }\n.dingtalk-member-section + .dingtalk-member-section .dingtalk-member-section-title { color: #42A45D; }\n.dingtalk-member-row { height: 28px; display: flex; align-items: center; gap: 7px; min-width: 0; }\n.dingtalk-member-avatar {\n  width: 18px;\n  height: 18px;\n  display: grid;\n  place-items: center;\n  flex: 0 0 18px;\n  overflow: hidden;\n  border-radius: 3px;\n  color: #FFFFFF;\n  font-size: 8px;\n  font-weight: 700;\n}\n.dingtalk-member-avatar img { width: 100%; height: 100%; object-fit: cover; }\n.dingtalk-member-name { min-width: 0; overflow: hidden; color: #25364B; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }\n.dingtalk-member-role { margin-left: auto; padding: 1px 4px; border-radius: 3px; background: #EEF2F7; color: #8C98A8; font-size: 9px; }\n@media (max-width: 1100px) {\n  .dingtalk-member-panel { display: none; }\n  .dingtalk-im-theme.dingtalk-members-open .dingtalk-chat-panel { right: 0; }\n}\n@media (max-width: 1000px) {\n  .dingtalk-im-theme { --dt-nav: 68px !important; }\n  .dingtalk-current-user-name,\n  .dingtalk-rail-item > span,\n  .dingtalk-rail-groups,\n  .dingtalk-rail-bottom span { display: none !important; }\n  .dingtalk-rail-head { justify-content: center; padding: 0; }\n  .dingtalk-rail-items { padding: 4px 8px; }\n  .dingtalk-rail-item { justify-content: center; padding: 0; }\n  .dingtalk-watermark-panel { right: 10px; width: min(310px, calc(100vw - 96px)); }\n}\n\n/* 钉钉深色模式：使用官方深色配色表中的分层灰阶与 #1668DC 强调色。 */\n\n.dingtalk-im-theme.dingtalk-dark {\n  color-scheme: dark !important;\n  --dt-blue: #1668DC;\n  --dt-blue-hover: #4D9CFF;\n  --dt-blue-soft: rgba(22, 104, 220, .16);\n  --dt-blue-chip: #173153;\n  --dt-title: #1668DC;\n  --dt-accent: #1668DC;\n  --dt-accent-soft: rgba(22, 104, 220, .16);\n  --dt-nav2-bg: #101011;\n  --dt-nav2-border: #2A2C2E;\n  --dt-text: #F7F7F7;\n  --dt-text-2: rgba(250, 252, 255, .72);\n  --dt-text-3: rgba(250, 252, 255, .55);\n  --dt-text-4: rgba(250, 252, 255, .4);\n  --dt-bg: #101011;\n  --dt-chat-bg: #101011;\n  --dt-hover: #272829;\n  --dt-active: rgba(22, 104, 220, .25);\n  --dt-bubble-other: #303031;\n  --dt-bubble-me: #093159;\n  --dt-border: rgba(255, 255, 255, .1);\n  --dt-border-strong: rgba(255, 255, 255, .2);\n  --dt-danger: #FF5962;\n  --dt-rail-bg: #000000;\n  --dt-surface-0: #000000;\n  --dt-surface-1: #101011;\n  --dt-surface-2: #181819;\n  --dt-surface-3: #202021;\n  --dt-surface-4: #2C2C2D;\n  --dt-divider: #2A2C2E;\n  --primary: #F7F7F7;\n  --primary-medium: rgba(250, 252, 255, .72);\n  --primary-low: rgba(250, 252, 255, .55);\n  --secondary: #101011;\n  --tertiary: #1668DC;\n  --header_background: #101011;\n  --header_primary: #F7F7F7;\n  --d-hover: #272829;\n  --d-sidebar-background: #101011;\n  --d-sidebar-border-color: #2A2C2E;\n}\n\nhtml.dingtalk-im-theme.dingtalk-dark,\nhtml.dingtalk-im-theme.dingtalk-dark body {\n  color-scheme: dark !important;\n  background: var(--dt-surface-0) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark #main-outlet-wrapper,\nhtml.dingtalk-im-theme.dingtalk-dark #main-outlet {\n  background: var(--dt-surface-0) !important;\n  color: var(--dt-text) !important;\n}\n\n/* 原生展开栏与通知菜单 */\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper {\n  background-color: var(--dt-surface-1) !important;\n  border-right-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n  --primary: #F7F7F7;\n  --primary-medium: rgba(250, 252, 255, .72);\n  --primary-low: rgba(250, 252, 255, .55);\n  --primary-low-mid: #595B5E;\n  --primary-very-low: #1F2022;\n  --primary-50: #161718;\n  --primary-100: #1B1C1D;\n  --primary-200: #2A2C2E;\n  --primary-300: #3F4143;\n  --secondary: #101011;\n  --tertiary: #1668DC;\n  --quaternary: #1668DC;\n  --d-hover: #272829;\n  --d-sidebar-background: #101011;\n  --d-sidebar-border-color: #2A2C2E;\n}\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-section-link {\n  color: rgba(250, 252, 255, .72) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-section-link:hover {\n  background-color: #272829 !important;\n  color: #F7F7F7 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-section-link.active {\n  background-color: rgba(22, 104, 220, .2) !important;\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content .fk-d-menu__inner-content,\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content > .dropdown-menu,\nhtml.dingtalk-im-theme.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu {\n  background-color: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, .45) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .user-menu.dingtalk-user-menu-float,\nhtml.dingtalk-im-theme.dingtalk-dark .user-menu.revamped.menu-panel.dingtalk-user-menu-float,\nhtml.dingtalk-im-theme.dingtalk-dark .user-menu.menu-panel.dingtalk-user-menu-float {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n  box-shadow: 0 12px 32px rgba(0, 0, 0, .45) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .user-menu.dingtalk-user-menu-float * {\n  color: inherit;\n  border-color: var(--dt-divider);\n}\n\n/* 工作台导航 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail {\n  background: var(--dt-surface-0) !important;\n  border-right-color: var(--dt-divider) !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-current-user-name,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-current-user-name {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-avatar {\n  background: #1668DC !important;\n  color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-avatar.is-notif-pinned {\n  box-shadow: 0 0 0 2px var(--dt-surface-0), 0 0 0 4px #2DC252 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-avatar-badge {\n  box-shadow: 0 0 0 2px var(--dt-surface-0) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-org-chip {\n  background: rgba(255, 255, 255, .05);\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-org-chip:hover {\n  background: rgba(255, 255, 255, .1);\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-org-logo {\n  background: linear-gradient(145deg, #4D9CFF, #235BA3);\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-group-item {\n  color: rgba(250, 252, 255, .72) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item svg,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-group-item svg {\n  color: rgba(250, 252, 255, .55) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item:hover,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-group-item:hover {\n  background: rgba(255, 255, 255, .07) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item.active,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-more.is-on {\n  background: rgba(22, 104, 220, .2) !important;\n  color: #1668DC !important;\n  box-shadow: none !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item.active svg,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-more.is-on svg {\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-toggle.is-dark {\n  background: rgba(22, 104, 220, .2) !important;\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-toggle.is-dark svg {\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-group-title,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-group-unread,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-bottom .dingtalk-rail-item {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-group-item svg,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-item svg {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-badge {\n  box-shadow: 0 0 0 2px var(--dt-surface-0) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-resizer:hover,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-rail-resizer.dragging,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-resizer:hover,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-resizer.dragging {\n  background: rgba(22, 104, 220, .35) !important;\n}\n\n/* 外观切换菜单 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-menu {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  box-shadow: 0 14px 36px rgba(0, 0, 0, .48) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-menu-title,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-menu button {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-menu button:hover {\n  background: rgba(255, 255, 255, .08) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-theme-menu button.is-active {\n  background: rgba(22, 104, 220, .2) !important;\n  color: #1668DC !important;\n}\n\n/* 会话列表 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-panel {\n  background: var(--dt-surface-2) !important;\n  border-right-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-search form {\n  background: var(--dt-surface-4) !important;\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-search form:focus-within {\n  background: var(--dt-surface-3) !important;\n  box-shadow: inset 0 0 0 1px rgba(22, 104, 220, .65) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-search input,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-search form > input[type=\"search\"] {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-search input::placeholder {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-add,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chip-icon {\n  background: var(--dt-surface-4) !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-add:hover,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chip-icon:hover {\n  background: #3F4143 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-chips {\n  background: var(--dt-surface-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chip {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chip.active {\n  background: var(--dt-surface-4) !important;\n  color: var(--dt-text) !important;\n  box-shadow: 0 1px 3px rgba(0, 0, 0, .35) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-nav {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  box-shadow: 0 10px 28px rgba(0, 0, 0, .42) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-nav a {\n  background: var(--dt-surface-2) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-nav a:hover {\n  background: var(--dt-hover) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-nav a.active {\n  background: rgba(22, 104, 220, .2) !important;\n  border-color: rgba(22, 104, 220, .45) !important;\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv:hover {\n  background: var(--dt-hover) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv.active {\n  background: #3D7ACC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-name {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-msg,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-time {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-name,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-msg,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-time {\n  color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-tag {\n  background: rgba(22, 104, 220, .2) !important;\n  border-color: rgba(22, 104, 220, .45) !important;\n  color: #80B7FF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-tag {\n  background: rgba(255, 255, 255, .13) !important;\n  border-color: rgba(255, 255, 255, .35) !important;\n  color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-avatar.is-group,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-conv-avatar.is-grid-mask {\n  background: var(--dt-surface-4) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-status {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-list-body::-webkit-scrollbar-thumb,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-body::-webkit-scrollbar-thumb {\n  background: #3F4143 !important;\n}\n\n/* 聊天区与消息气泡 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-panel {\n  background: var(--dt-surface-1) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-header {\n  background: var(--dt-surface-2) !important;\n  border-bottom-color: var(--dt-divider) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-title {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-sub,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-count {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-chip {\n  background: rgba(22, 104, 220, .2) !important;\n  border-color: rgba(22, 104, 220, .45) !important;\n  color: #80B7FF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-icon-btn {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-icon-btn:hover {\n  background: rgba(255, 255, 255, .08) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-topic-bookmark.is-bookmarked {\n  background: rgba(22, 104, 220, .2) !important;\n  color: #80B7FF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-body {\n  background-color: var(--dt-surface-1) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-name,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-meta,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-time-sep {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-reply-reference {\n  color: var(--dt-text-2) !important;\n  background: rgba(22, 104, 220, .14) !important;\n  border-left-color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-reply-reference:hover {\n  background: rgba(22, 104, 220, .22) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-reply-reference-label { color: #80B7FF !important; }\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-reply-reference-preview { color: var(--dt-text-3) !important; }\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-bubble {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-other .dingtalk-msg-bubble {\n  background: #303031 !important;\n  box-shadow: none !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-me .dingtalk-msg-bubble {\n  background: #093159 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-other .dingtalk-msg-bubble::before {\n  border-right-color: #303031 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-me .dingtalk-msg-bubble::before {\n  border-left-color: #093159 !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-bubble pre {\n  background: rgba(255, 255, 255, .07) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-bubble blockquote {\n  background: rgba(22, 104, 220, .12) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-bubble a {\n  color: #80B7FF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-tool {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-tool:hover,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-tool.liked,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-tool.bookmarked {\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-msg-tools {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  box-shadow: 0 4px 14px rgba(0, 0, 0, .35) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-empty,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-error,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-loading {\n  color: var(--dt-text-3) !important;\n}\n\n/* 置顶消息、水印与回复输入区 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-pinned-banner {\n  background: #19191A !important;\n  border-color: #295794 !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-pinned-content b {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-pinned-close {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-panel {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n  box-shadow: 0 14px 36px rgba(0, 0, 0, .5) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-head strong,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-field > span {\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-close:hover {\n  background: rgba(255, 255, 255, .08) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-text {\n  background: var(--dt-surface-4) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-hint,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-close,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-actions button {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-actions button {\n  background: var(--dt-surface-4) !important;\n  border-color: var(--dt-divider) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-watermark-actions .dingtalk-watermark-save {\n  background: #1668DC !important;\n  border-color: #1668DC !important;\n  color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-composer {\n  background: var(--dt-surface-1) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-composer-card {\n  background: var(--dt-surface-2) !important;\n  border-color: var(--dt-divider) !important;\n  box-shadow: none !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-composer-card:hover {\n  border-color: rgba(22, 104, 220, .55) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark textarea.dingtalk-chat-compose,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-chat-compose {\n  color: var(--dt-text) !important;\n  caret-color: #1668DC;\n}\nhtml.dingtalk-im-theme.dingtalk-dark textarea.dingtalk-chat-compose::placeholder {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-compose-status {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-reply-target {\n  background: rgba(255, 255, 255, .05) !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-send-btn:not(:disabled) {\n  color: #1668DC !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-send-btn:not(:disabled):hover {\n  background: rgba(22, 104, 220, .14) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-composer-tools .hint {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-card {\n  background: var(--dt-surface-3) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n  box-shadow: 0 14px 36px rgba(0, 0, 0, .5) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-close:hover {\n  background: rgba(255, 255, 255, .08) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-close,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-status,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-actions button {\n  color: var(--dt-text-3) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-status.error { color: #FF6B73 !important; }\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-status.busy { color: #1668DC !important; }\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-status.success { color: #21C978 !important; }\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-input,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-actions button {\n  background: var(--dt-surface-4) !important;\n  border-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-edit-dialog-actions .dingtalk-edit-save {\n  background: #1668DC !important;\n  border-color: #1668DC !important;\n  color: #FFFFFF !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-mode-fab {\n  background: #1668DC !important;\n  box-shadow: 0 5px 18px rgba(22, 104, 220, .32) !important;\n}\n\n/* 群成员栏 */\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-member-panel {\n  background: var(--dt-surface-2) !important;\n  border-left-color: var(--dt-divider) !important;\n  color: var(--dt-text) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-member-header {\n  border-bottom-color: var(--dt-divider) !important;\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-member-actions,\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-member-name {\n  color: var(--dt-text-2) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark .dingtalk-member-role {\n  background: var(--dt-surface-4) !important;\n  color: var(--dt-text-3) !important;\n}\n\nhtml.dingtalk-im-theme.dingtalk-dark #d-splash {\n  background: var(--dt-surface-0) !important;\n}\nhtml.dingtalk-im-theme.dingtalk-dark #d-splash .dots {\n  background-color: #1668DC !important;\n}\n";
+
+/* 主体逻辑：依赖 pure.js 中的纯函数与 build.mjs 注入的 THEME_CSS 常量。
+ * 本文件不单独运行——由 build.mjs 组装为 linuxdo-dingtalk.user.js。 */
+
+/* ============================== 常量 ============================== */
 
   const STYLE_ID = "linuxdo-dingtalk-theme";
   const FAVICON_ID = "dingtalk-favicon";
@@ -25,10 +152,8 @@
 
   const RAIL_WIDTH = 54; // 钉钉 7.x 窄图标导航栏
   const NAV2_WIDTH = 240; // 展开栏（原生侧栏原样搬入，默认收起）
-  const STRIP_WIDTH = 0; // 钉钉布局无窄条
   const LIST_WIDTH = 256; // 会话列表
   const MEMBER_WIDTH = 192; // 群成员栏
-  const TITLEBAR_HEIGHT = 0; // 钉钉 7.x 无全局顶栏
   const WATERMARK_ENABLED_KEY = "linuxdo-dingtalk-watermark-enabled";
   const WATERMARK_TEXT_KEY = "linuxdo-dingtalk-watermark-text";
   const DEFAULT_WATERMARK_TEXT = "linux.do · 内部资料";
@@ -74,11 +199,6 @@
     "#reply-control .popup-tip.bad",
     "#reply-control [role='alert']"
   ].join(", ");
-
-  const AVATAR_COLORS = [
-    "#1677FF", "#13C2C2", "#5B8FF9", "#8B6CFF",
-    "#10B981", "#E6A23C", "#61758A", "#E85D5D"
-  ];
 
   /* ============================== 内联 SVG 图标 ============================== */
 
@@ -152,35 +272,7 @@
 
   const FAVICON_URI = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJhIiB4MT0iOCIgeTE9IjQiIHgyPSI1NiIgeTI9IjYwIiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzE2NzdGRiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzA5NThEOSIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE0IiBmaWxsPSJ1cmwoI2EpIi8+PHBhdGggZmlsbD0iI2ZmZiIgZD0iTTM2IDEwIDE4IDM2aDExbC0zIDE4IDIwLTI4SDM0bDQtMTZ6Ii8+PC9zdmc+";
 
-
   /* ============================== 工具函数 ============================== */
-
-  function escapeHtml(text) {
-    return String(text ?? "").replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    }[c]));
-  }
-
-  function debounce(fn, wait) {
-    let timer;
-    return function (...args) {
-      clearTimeout(timer);
-      timer = setTimeout(() => fn.apply(this, args), wait);
-    };
-  }
-
-  function avatarColor(name) {
-    let hash = 0;
-    const s = String(name || "?");
-    for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) | 0;
-    return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
-  }
-
-  function avatarLetter(name) {
-    const s = String(name || "?").trim();
-    const ch = [...s][0] || "?";
-    return /[a-z]/i.test(ch) ? ch.toUpperCase() : ch;
-  }
 
   /** 优先用户显示名（name），再退回 username */
   function userDisplayName(user, fallback) {
@@ -224,7 +316,6 @@
       loadList(listState.apiPath || listApiForPath(location.pathname, location.search), true);
     }
   }
-
 
   const SURNAMES = [
     "赵","钱","孙","李","周","吴","郑","王","冯","陈","褚","卫","蒋","沈","韩","杨","朱","秦","尤","许",
@@ -275,7 +366,6 @@
     return `<span class="dingtalk-conv-avatar is-grid-mask" style="background:transparent">${cells.join("")}</span>`;
   }
 
-
   function ensureMaskAvatarToggle(panel) {
     if (!panel) return;
     const actions = panel.querySelector(".dingtalk-list-actions");
@@ -311,50 +401,39 @@
     return new URL(url, location.origin).href;
   }
 
-  function formatTime(iso) {
-    if (!iso) return "";
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return "";
-    const now = Date.now();
-    const diff = now - date.getTime();
-    const minute = 60e3, hour = 3600e3, day = 86400e3;
-    if (diff < minute) return "刚刚";
-    if (diff < hour) return `${Math.floor(diff / minute)} 分钟前`;
-    if (diff < day && date.getDate() === new Date().getDate()) {
-      return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-    }
-    if (diff < 2 * day) return "昨天";
-    if (diff < 365 * day) return `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, "0")}`;
-    return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
-  }
-
-  function formatClock(iso) {
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return "";
-    return `${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-  }
+  const API_TIMEOUT_MS = 15000; // 弱网兜底：只作用于 JSON 只读请求；上传/发帖走原生 fetch 不受限
 
   async function api(path, options = {}) {
-    const resp = await fetch(path, {
-      headers: { Accept: "application/json" },
-      credentials: "same-origin",
-      ...options
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    return resp.json();
+    const { timeoutMs = API_TIMEOUT_MS, signal, ...rest } = options;
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = signal ? null : new AbortController();
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const resp = await fetch(path, {
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+          ...rest,
+          signal: signal || (controller && controller.signal)
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return await resp.json();
+      } catch (error) {
+        // 超时与网络错误重试一次；HTTP 状态错误不重试（404 重拉无意义）
+        const aborted = !signal && error?.name === "AbortError";
+        if (aborted) error = new Error(`请求超时（约 ${Math.round(timeoutMs / 1000)} 秒）`);
+        const retriable = !signal && attempt === 0 && (aborted || error instanceof TypeError);
+        if (!retriable) throw error;
+        lastError = error;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    throw lastError;
   }
 
   let cachedUsername = null;
   let cachedUserId = null;
-
-  function normalizeUsername(name) {
-    return String(name ?? "").trim().replace(/^@/, "").toLowerCase();
-  }
-
-  function normalizeUserId(value) {
-    const id = String(value ?? "").trim();
-    return id ? id.toLowerCase() : "";
-  }
 
   function extractUsernameFromHref(href) {
     if (!href) return null;
@@ -469,11 +548,6 @@
     return getCurrentUserIdentity().username;
   }
 
-  function booleanFlag(value) {
-    return value === true || value === 1 || value === "1" ||
-      (typeof value === "string" && value.trim().toLowerCase() === "true");
-  }
-
   function postUsername(post) {
     return post?.username || post?.user?.username || post?.author?.username || "";
   }
@@ -492,32 +566,6 @@
     const me = normalizeUsername(myName || identity.username);
     const author = normalizeUsername(postUsername(post));
     return Boolean(me && author && me === author);
-  }
-
-  function isTopicPath(pathname) {
-    return /^\/t\//.test(pathname);
-  }
-
-  /** /t/:slug/:id(/:post) 或 /t/:id(/:post) */
-  function topicRouteFromPath(pathname) {
-    const parts = String(pathname || "").split("/").filter(Boolean);
-    if (parts[0] !== "t" || parts.length < 2) return { topicId: null, postNumber: 0, slug: "" };
-    const postOf = (value) => (/^\d+$/.test(value || "") ? Number(value) : 0);
-    if (/^\d+$/.test(parts[1])) {
-      return { topicId: Number(parts[1]), postNumber: postOf(parts[2]), slug: "" };
-    }
-    if (/^\d+$/.test(parts[2] || "")) {
-      return { topicId: Number(parts[2]), postNumber: postOf(parts[3]), slug: parts[1] };
-    }
-    return { topicId: null, postNumber: 0, slug: parts[1] || "" };
-  }
-
-  function topicIdFromPath(pathname) {
-    return topicRouteFromPath(pathname).topicId;
-  }
-
-  function postNumberFromPath(pathname) {
-    return topicRouteFromPath(pathname).postNumber;
   }
 
   function readLastReadMap() {
@@ -572,2722 +620,6 @@
     return `${apiPath}${query.startsWith("?") ? query : ""}`;
   }
 
-  /* ============================== CSS ============================== */
-
-  const RAW_CSS = String.raw`
-    /* ---------- Token ---------- */
-    .${ROOT_CLASS} {
-      color-scheme: light !important;
-      --dt-blue: #1677FF;
-      --dt-blue-hover: #0958D9;
-      --dt-blue-soft: #E6F4FF;
-      --dt-blue-chip: #BAE0FF;
-      --dt-title: #171B23;
-      --dt-accent: #1677FF;
-      --dt-accent-soft: #E6F4FF;
-      --dt-nav2-bg: #FFFFFF;
-      --dt-nav2-border: #E6E8EB;
-      --dt-text: #171B23;
-      --dt-text-2: #484B51;
-      --dt-text-3: #8A8F99;
-      --dt-text-4: #B0B4BE;
-      --dt-bg: #FFFFFF;
-      --dt-chat-bg: #F5F6F7;
-      --dt-hover: #F2F3F5;
-      --dt-active: #E6F4FF;
-      --dt-bubble-other: #FFFFFF;
-      --dt-bubble-me: #DCEEFF;
-      --dt-border: #E6E8EB;
-      --dt-border-strong: #D5D8DE;
-      --dt-danger: #FF4D4F;
-      --dt-rail-bg: #F5F6F7;
-      --dt-strip-bg: transparent;
-      --dt-nav: ${RAIL_WIDTH}px;
-      --dt-nav2w: 0px;
-      --dt-strip: ${STRIP_WIDTH}px;
-      --dt-list: ${LIST_WIDTH}px;
-      --dt-header-h: ${TITLEBAR_HEIGHT}px;
-      --dt-font: "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Inter, -apple-system, BlinkMacSystemFont, sans-serif;
-      --radius: 8px;
-
-      --primary: var(--dt-text);
-      --primary-medium: var(--dt-text-2);
-      --primary-low: var(--dt-text-3);
-      --secondary: var(--dt-bg);
-      --tertiary: var(--dt-accent);
-      --header_background: #FFFFFF;
-      --header_primary: var(--dt-text);
-      --d-hover: var(--dt-hover);
-    }
-
-    /* 整站颜色模式：由运行时同步 html/body 与站点 stylesheet */
-    html.${ROOT_CLASS},
-    html.${ROOT_CLASS} body {
-      color-scheme: light !important;
-    }
-
-    /* ---------- 字体与基础 ---------- */
-    .${ROOT_CLASS} body { font-family: var(--dt-font) !important; }
-
-    /* 站点无全局 border-box：自绘面板统一盒模型，否则 padding 会加宽导致互相堆叠 */
-    .dingtalk-rail, .dingtalk-rail *,
-    .dingtalk-strip, .dingtalk-strip *,
-    .dingtalk-list-panel, .dingtalk-list-panel *,
-    .dingtalk-chat-panel, .dingtalk-chat-panel *,
-    .dingtalk-mode-fab { box-sizing: border-box; }
-
-    /* ---------- 顶栏视觉隐藏（保留 DOM，供 user-menu 挂载/点击） ---------- */
-    .${ROOT_CLASS} .d-header-wrap,
-    .${ROOT_CLASS} .d-header {
-      position: fixed !important;
-      left: 0 !important; top: 0 !important;
-      width: 0 !important; height: 0 !important;
-      max-width: 0 !important; max-height: 0 !important;
-      overflow: hidden !important;
-      opacity: 0 !important;
-      pointer-events: none !important;
-      margin: 0 !important; padding: 0 !important;
-      border: none !important;
-      clip: rect(0, 0, 0, 0) !important;
-      z-index: -1 !important;
-    }
-    /* 允许脚本对用户按钮做 programmatic click */
-    .${ROOT_CLASS} #current-user,
-    .${ROOT_CLASS} #toggle-current-user,
-    .${ROOT_CLASS} .header-dropdown-toggle.current-user {
-      pointer-events: auto !important;
-    }
-    .${ROOT_CLASS} #main-outlet-wrapper {
-      padding-top: var(--dt-header-h) !important;
-      margin-left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip)) !important;
-    }
-
-    /* ---------- 展开栏：原生侧栏原样搬入（内容与文案不变，≡ 滑出） ---------- */
-    .${ROOT_CLASS}.dingtalk-nav2-open { --dt-nav2w: ${NAV2_WIDTH}px; }
-    html.${ROOT_CLASS} body .sidebar-wrapper {
-      display: block !important;
-      position: fixed;
-      left: var(--dt-nav); top: 0; bottom: 0;
-      width: ${NAV2_WIDTH}px !important;
-      background-color: #FFFFFF !important;
-      background-image: none !important;
-      backdrop-filter: none !important;
-      box-shadow: none !important;
-      border-right: 1px solid var(--dt-border);
-      z-index: 600;
-      transform: translateX(-105%);
-      visibility: hidden;
-      transition: transform 0.18s ease, visibility 0.18s;
-      /* 站点可能是深色方案：强制钉钉浅色调色板 */
-      --primary: var(--dt-text);
-      --primary-medium: var(--dt-text-2);
-      --primary-low: var(--dt-text-3);
-      --primary-low-mid: #BBBFC4;
-      --primary-very-low: #F0F2F5;
-      --primary-50: #F5F6F7;
-      --primary-100: #EBEDEF;
-      --primary-200: #E8E9EB;
-      --primary-300: #DEE0E3;
-      --secondary: #FFFFFF;
-      --tertiary: var(--dt-accent);
-      --quaternary: var(--dt-accent);
-      --d-hover: var(--dt-hover);
-      --d-sidebar-background: #FFFFFF;
-      --d-sidebar-border-color: var(--dt-border);
-      color: var(--dt-text);
-    }
-    /* 可能盖住白底的子层/伪层一律透明 */
-    html.${ROOT_CLASS} body .sidebar-wrapper *,
-    html.${ROOT_CLASS} body .sidebar-wrapper *::before,
-    html.${ROOT_CLASS} body .sidebar-wrapper *::after {
-      background-color: transparent !important;
-      background-image: none !important;
-      backdrop-filter: none !important;
-    }
-    .${ROOT_CLASS}.dingtalk-nav2-open .sidebar-wrapper {
-      transform: none;
-      visibility: visible;
-    }
-    /*
-     * 锁定态把 #main-outlet-wrapper 设成 pointer-events:none，
-     * 而 Discourse 的 .sidebar-wrapper 在其内部 → 展开后只能看不能点。
-     * 侧栏自身及子元素显式恢复点击。
-     */
-    .${ROOT_CLASS} .sidebar-wrapper,
-    .${ROOT_CLASS} .sidebar-wrapper * {
-      pointer-events: auto !important;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-container {
-      height: 100%;
-      border-right: none;
-    }
-    /* 侧栏内部元素统一到钉钉浅色观感 */
-    .${ROOT_CLASS} .sidebar-wrapper .sidebar-section-header,
-    .${ROOT_CLASS} .sidebar-wrapper .sidebar-section-header-text {
-      color: var(--dt-text-3) !important;
-    }
-    .${ROOT_CLASS} .sidebar-wrapper .sidebar-section-link {
-      color: var(--dt-text-2) !important;
-      border-radius: 8px;
-      transition: background-color 0.15s;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-section-link:hover {
-      background-color: var(--dt-hover) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-section-link.active {
-      background-color: var(--dt-active) !important;
-      color: var(--dt-accent) !important;
-    }
-    .${ROOT_CLASS} .sidebar-wrapper .sidebar-section-content svg,
-    .${ROOT_CLASS} .sidebar-wrapper .sidebar-section-link-prefix {
-      color: var(--dt-text-3);
-    }
-    /* 底部黑色聊天抽屉与侧栏底栏（用户栏）会破坏三栏观感，隐藏（不限于 sidebar 内部） */
-    .${ROOT_CLASS} .chat-drawer-container,
-    .${ROOT_CLASS} #chat-drawer,
-    .${ROOT_CLASS} .chat-drawer,
-    .${ROOT_CLASS} [class*="sidebar-footer"],
-    .${ROOT_CLASS} [id*="chat-drawer"] {
-      display: none !important;
-    }
-
-    /* ---------- 窄图标条：假 icon（纯装饰） ---------- */
-    .dingtalk-strip {
-      display: none !important;
-    }
-    .dingtalk-strip-item {
-      width: 32px; height: 32px; border-radius: 8px;
-      display: flex; align-items: center; justify-content: center;
-      color: var(--dt-text-2);
-      position: relative; flex-shrink: 0;
-      cursor: default; user-select: none;
-    }
-    .dingtalk-strip-item svg { width: 17px; height: 17px; }
-    .dingtalk-strip-badge {
-      position: absolute; top: -4px; right: -10px;
-      min-width: 14px; height: 14px; padding: 0 4px;
-      background: var(--dt-danger); color: #fff;
-      font-size: 9px; line-height: 14px; text-align: center;
-      border-radius: 7px; font-weight: 500;
-    }
-    /*
-     * 原生用户菜单必须留在 .user-menu-dropdown-wrapper 内：
-     * Discourse 用该父层判断“点击菜单内/外”，拆出子节点会让所有菜单项在
-     * pointerdown 阶段被误判为外部点击。打开时仅解除顶栏祖先的裁剪。
-     */
-    .${ROOT_CLASS}.dingtalk-notif-open .d-header-wrap,
-    .${ROOT_CLASS}.dingtalk-notif-open .d-header {
-      overflow: visible !important;
-      opacity: 1 !important;
-      visibility: visible !important;
-      pointer-events: none !important;
-      clip: auto !important;
-      z-index: 450 !important;
-    }
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu-dropdown-wrapper {
-      overflow: visible !important;
-      pointer-events: none !important;
-      visibility: visible !important;
-    }
-    .${ROOT_CLASS}.dingtalk-notif-open .d-header .contents > :not(.panel),
-    .${ROOT_CLASS}.dingtalk-notif-open .d-header .panel > :not(.user-menu-dropdown-wrapper) {
-      visibility: hidden !important;
-      pointer-events: none !important;
-    }
-    /* 左侧栏头像通知：仅在 html.dingtalk-notif-open 时显示，避免关不掉 */
-    .${ROOT_CLASS} .user-menu.dingtalk-user-menu-float,
-    .${ROOT_CLASS} .user-menu.revamped.menu-panel.dingtalk-user-menu-float,
-    .${ROOT_CLASS} .user-menu.menu-panel.dingtalk-user-menu-float {
-      display: none !important;
-      opacity: 0 !important;
-      visibility: hidden !important;
-      pointer-events: none !important;
-    }
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {
-      display: block !important;
-      position: fixed !important;
-      left: 8px !important;
-      top: calc(var(--dt-header-h) + 4px) !important;
-      right: auto !important;
-      bottom: auto !important;
-      width: 320px !important;
-      max-width: min(320px, calc(100vw - 20px)) !important;
-      max-height: calc(100vh - 28px) !important;
-      margin: 0 !important;
-      z-index: 450 !important;
-      box-shadow: 0 8px 28px rgba(31, 35, 41, 0.18) !important;
-      border-radius: 8px !important;
-      overflow: auto !important;
-      pointer-events: auto !important;
-      opacity: 1 !important;
-      visibility: visible !important;
-      background: #fff !important;
-      color: var(--dt-text) !important;
-      clip: auto !important;
-    }
-
-    /* ---------- 最左：钉钉文字导航栏（浅色渐变；仅「更多」可点，展开原生侧栏） ---------- */
-
-    /* ---------- 顶部浅色 titlebar ---------- */
-    .dingtalk-titlebar {
-      position: fixed; left: 0; right: 0; top: 0;
-      height: var(--dt-header-h);
-      background: linear-gradient(90deg, #D5E0F8 0%, #DCE4F9 100%);
-      color: var(--dt-text);
-      display: flex; align-items: center;
-      padding: 0 10px;
-      z-index: 500;
-      font-family: var(--dt-font);
-      user-select: none;
-      gap: 8px;
-    }
-    /* 顶栏左侧：当前用户头像（沿用 rail-avatar 类名，复用通知菜单逻辑） */
-    .dingtalk-titlebar .me-chip { position: relative; width: 26px; height: 26px; flex-shrink: 0; }
-    .dingtalk-titlebar .dingtalk-rail-avatar {
-      width: 26px; height: 26px; border-radius: 6px; font-size: 11px;
-    }
-    .dingtalk-titlebar .dingtalk-rail-avatar-badge {
-      top: -5px; right: -7px; min-width: 14px; height: 14px; padding: 0 3px;
-      font-size: 9px; line-height: 14px; border-radius: 7px;
-    }
-    .dingtalk-titlebar .title-search {
-      margin: 2px auto 0;
-      width: min(420px, 36vw);
-      height: 26px; border-radius: 13px;
-      background: #EFF1FB;
-      display: flex; align-items: center; gap: 6px;
-      padding: 0 12px; color: var(--dt-text-3); font-size: 12px;
-      position: relative;
-    }
-    .dingtalk-titlebar .title-search form {
-      display: flex; align-items: center; gap: 6px; width: 100%; margin: 0;
-    }
-    .dingtalk-titlebar .title-search svg { opacity: .9; flex-shrink: 0; color: var(--dt-text-3); width: 14px; height: 14px; }
-    .dingtalk-titlebar .title-search input {
-      flex: 1; min-width: 0; border: 0; outline: none; background: transparent;
-      color: var(--dt-text); font-size: 12px; font-family: var(--dt-font);
-      text-align: center; line-height: 26px; padding: 0; height: 100%;
-    }
-    .dingtalk-titlebar .title-search input::placeholder { color: var(--dt-text-4); text-align: center; }
-    .dingtalk-titlebar .title-actions { display: flex; align-items: center; gap: 6px; margin-left: 8px; flex-shrink: 0; }
-    .dingtalk-titlebar .t-btn {
-      width: 28px; height: 28px; border: 0; background: transparent; color: var(--dt-text-2);
-      border-radius: 6px; cursor: pointer; display: grid; place-items: center; padding: 0;
-      position: relative;
-    }
-    .dingtalk-titlebar .t-btn:hover { background: rgba(0,0,0,.05); }
-    .dingtalk-titlebar .t-btn .dot {
-      position: absolute; top: 4px; right: 4px; width: 6px; height: 6px;
-      background: var(--dt-danger); border-radius: 50%;
-    }
-    .dingtalk-titlebar .t-btn.ai {
-      width: 24px; height: 24px; border-radius: 50%; color: #fff;
-      background: conic-gradient(from 210deg, #7C5CFF, #1677FF, #00C56C, #FFB020, #7C5CFF);
-    }
-    .dingtalk-titlebar .t-btn.ai svg { width: 12px; height: 12px; }
-    .dingtalk-titlebar .t-btn svg { width: 16px; height: 16px; }
-
-    .dingtalk-rail {
-      position: fixed; left: 0; top: var(--dt-header-h); bottom: 0;
-      width: var(--dt-nav);
-      background: linear-gradient(180deg, #D5E0F8 0%, #DCE4F9 100%);
-      display: flex; flex-direction: column; align-items: center;
-      padding: 6px 0 8px;
-      z-index: 350;
-      font-family: var(--dt-font);
-      /* 不能 overflow:hidden：顶部组织 chip 的名称要溢出到中栏头部区 */
-      overflow: visible;
-    }
-    .dingtalk-rail-head {
-      width: 100%; flex-shrink: 0;
-      padding: 2px 8px 8px;
-      position: relative; z-index: 360;
-    }
-    .dingtalk-rail-org-chip {
-      display: flex; align-items: center; gap: 6px;
-      white-space: nowrap; cursor: pointer;
-      border-radius: 8px; padding: 2px 4px; margin-left: -4px;
-    }
-    .dingtalk-rail-org-chip:hover { background: rgba(255,255,255,.6); }
-    .dingtalk-rail-org-chip:hover .dingtalk-rail-org-name { color: var(--dt-blue); }
-    .dingtalk-rail-org-logo img { width: 100%; height: 100%; object-fit: cover; border-radius: 6px; }
-    .dingtalk-rail-org-logo {
-      width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
-      background: #4096FF; color: #fff;
-      display: grid; place-items: center; font-size: 12px; font-weight: 700;
-    }
-    .dingtalk-rail-org-name { font-size: 13px; font-weight: 600; color: var(--dt-text); }
-    .dingtalk-rail-org-chip > svg { width: 10px; height: 10px; color: var(--dt-text-3); flex-shrink: 0; }
-    /* 头像基础样式（现挂在 titlebar 左侧，类名保留以复用通知逻辑） */
-    .dingtalk-rail-avatar {
-      width: 36px; height: 36px; border-radius: 8px;
-      overflow: hidden;
-      display: flex; align-items: center; justify-content: center;
-      color: #fff; font-size: 13px; font-weight: 700;
-      background: #F3A23A;
-      cursor: pointer;
-    }
-    .dingtalk-rail-avatar img { width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
-    .dingtalk-rail-avatar.is-notif-pinned {
-      box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--dt-accent);
-    }
-    .dingtalk-rail-avatar-badge {
-      position: absolute; top: -4px; right: -6px;
-      min-width: 16px; height: 16px; padding: 0 4px;
-      background: var(--dt-danger); color: #fff;
-      font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
-      border-radius: 8px;
-      box-shadow: 0 0 0 2px #fff;
-    }
-    .dingtalk-rail-search { display: none !important; }
-    .dingtalk-rail-items {
-      flex: 1; width: 100%; overflow: auto;
-      display: flex; flex-direction: column; align-items: center;
-      padding: 0 8px;
-    }
-    .dingtalk-rail-items::-webkit-scrollbar { width: 0; }
-    .dingtalk-rail-item {
-      width: 100%; border: 0; background: transparent; border-radius: 10px;
-      display: flex; flex-direction: row; align-items: center; justify-content: flex-start;
-      gap: 8px;
-      padding: 9px 10px; color: var(--dt-text-2); cursor: pointer; position: relative;
-      font-size: 16px; line-height: 1; text-align: left;
-    }
-    .dingtalk-rail-item svg { width: 20px; height: 20px; color: #5B616C; flex-shrink: 0; }
-    .dingtalk-rail-item span { white-space: nowrap; }
-    .dingtalk-rail-item:hover { background: rgba(255,255,255,.65); }
-    .dingtalk-rail-item.active { color: var(--dt-blue); background: #FFFFFF; box-shadow: 0 1px 4px rgba(31,35,41,.06); }
-    .dingtalk-rail-item.active svg { color: var(--dt-blue); }
-    .dingtalk-rail-bottom { width: 100%; flex-shrink: 0; padding: 4px 8px 0; }
-    .dingtalk-theme-controls { position: relative; display: flex; flex-direction: column; gap: 1px; }
-    .dingtalk-theme-toggle,
-    .dingtalk-theme-options { position: relative; }
-    .dingtalk-theme-toggle .dingtalk-theme-icon,
-    .dingtalk-theme-options .dingtalk-theme-icon { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
-    .dingtalk-theme-options { opacity: .82; }
-    .dingtalk-theme-options:hover { opacity: 1; }
-    .dingtalk-theme-menu[hidden] { display: none !important; }
-    .dingtalk-theme-menu {
-      position: fixed;
-      left: calc(var(--dt-nav) + 10px);
-      bottom: 12px;
-      z-index: 1200;
-      width: 190px;
-      padding: 7px;
-      border: 1px solid var(--dt-border);
-      border-radius: 10px;
-      background: var(--dt-bg);
-      box-shadow: 0 12px 30px rgba(31, 35, 41, .18);
-      font-family: var(--dt-font);
-    }
-    .dingtalk-theme-menu-title { padding: 5px 8px 7px; color: var(--dt-text-3); font-size: 11px; }
-    .dingtalk-theme-menu button {
-      width: 100%; height: 34px; display: flex; align-items: center; gap: 8px;
-      padding: 0 8px; border: 0; border-radius: 7px; background: transparent;
-      color: var(--dt-text-2); font: 13px var(--dt-font); text-align: left; cursor: pointer;
-    }
-    .dingtalk-theme-menu button:hover { background: var(--dt-hover); color: var(--dt-text); }
-    .dingtalk-theme-menu button.is-active { background: var(--dt-accent-soft); color: var(--dt-accent); font-weight: 600; }
-    .dingtalk-theme-menu button svg { width: 16px; height: 16px; flex: 0 0 auto; }
-    .dingtalk-rail-more.is-on { color: var(--dt-blue); background: #FFFFFF; box-shadow: 0 1px 4px rgba(31,35,41,.06); }
-    .dingtalk-rail-more.is-on svg { color: var(--dt-blue); }
-    /* 右边缘拖拽柄：左右拉伸 rail */
-    .dingtalk-rail-resizer {
-      position: fixed; top: var(--dt-header-h); bottom: 0;
-      left: calc(var(--dt-nav) - 3px); width: 6px;
-      cursor: col-resize; z-index: 400;
-      touch-action: none;
-    }
-    .dingtalk-rail-resizer:hover,
-    .dingtalk-rail-resizer.dragging { background: rgba(26,135,255,.3); }
-    /* 窄宽度 → 纯图标模式 */
-    .dingtalk-rail-compact .dingtalk-rail-item { justify-content: center; padding: 8px 0; }
-    .dingtalk-rail-compact .dingtalk-rail-item span { display: none; }
-    .dingtalk-rail-compact .dingtalk-rail-head { padding: 2px 0 8px; display: flex; justify-content: center; }
-    .dingtalk-rail-compact .dingtalk-rail-org-name,
-    .dingtalk-rail-compact .dingtalk-rail-org-chip > svg { display: none; }
-    .dingtalk-rail-compact .dingtalk-rail-badge { left: auto; right: 8px; }
-    .dingtalk-rail-badge {
-      position: absolute; top: 3px; left: 26px; right: auto;
-      min-width: 16px; height: 16px; padding: 0 4px;
-      background: var(--dt-danger); color: #fff; border-radius: 8px;
-      font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
-    }
-
-    .dingtalk-nav2-cat-dot {
-      width: 10px; height: 10px; border-radius: 3px;
-      flex-shrink: 0; margin: 0 4px;
-    }
-
-    /* ---------- 聊天 header 头像与标题行 ---------- */
-    .dingtalk-chat-head-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .dingtalk-chat-avatar {
-      width: 28px; height: 28px; border-radius: 6px;
-      flex-shrink: 0; overflow: hidden;
-      display: flex; align-items: center; justify-content: center;
-      color: #fff; font-size: 13px; font-weight: 600;
-    }
-    /* ---------- 聊天头：标题行（人数 + 分类 chip） ---------- */
-    .dingtalk-chat-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-    .dingtalk-chat-count {
-      display: inline-flex; align-items: center; gap: 2px;
-      font-size: 12px; color: var(--dt-text-3); font-weight: 400; flex-shrink: 0;
-    }
-    .dingtalk-chat-count svg { width: 13px; height: 13px; }
-    .dingtalk-chat-chips { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
-    .dingtalk-chat-chip {
-      display: inline-flex; align-items: center; gap: 3px;
-      height: 18px; padding: 0 5px; border-radius: 4px;
-      font-size: 11px; line-height: 1; white-space: nowrap;
-      color: var(--dt-blue) !important; background: var(--dt-blue-soft);
-      border: 1px solid #C9E2FF !important;
-      text-decoration: none !important; cursor: pointer;
-    }
-    .dingtalk-chat-chip .dingtalk-nav2-cat-dot { width: 8px; height: 8px; border-radius: 2px; margin: 0; }
-
-    /* ---------- 隐藏原生主内容（三栏路由） ---------- */
-    .${ROOT_CLASS}.${LOCK_CLASS} body { overflow: hidden !important; }
-    .${ROOT_CLASS}.${LOCK_CLASS} #main-outlet > * {
-      visibility: hidden !important;
-      height: 0 !important;
-      overflow: hidden !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      border: 0 !important;
-    }
-
-    /* ---------- 中栏右边缘拖拽柄 ---------- */
-    .dingtalk-list-resizer {
-      position: fixed; top: var(--dt-header-h); bottom: 0;
-      left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-list) - 3px); width: 6px;
-      cursor: col-resize; z-index: 400; touch-action: none;
-    }
-    .dingtalk-list-resizer:hover,
-    .dingtalk-list-resizer.dragging { background: rgba(26,135,255,.25); }
-    .${ROOT_CLASS}.${LOCK_CLASS}.dingtalk-nav2-open .dingtalk-list-resizer { left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-list) - 3px); }
-
-    /* ---------- 中栏：会话列表 ---------- */
-    .dingtalk-list-panel {
-      position: fixed;
-      top: var(--dt-header-h);
-      left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip));
-      width: var(--dt-list);
-      bottom: 0;
-      background: #F5F7FB;
-      border-right: 1px solid var(--dt-border);
-      display: flex;
-      flex-direction: column;
-      z-index: 200;
-      font-family: var(--dt-font);
-    }
-    .dingtalk-list-header {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      height: 44px;
-      padding: 0 10px;
-      flex-shrink: 0;
-      border-bottom: 1px solid transparent;
-    }
-    .dingtalk-list-title { display: none !important; }
-    /* 消息/未读：分段控件胶囊 */
-    .dingtalk-list-chips {
-      display: inline-flex; align-items: center; gap: 2px;
-      background: #E7EAF1; border-radius: 14px; padding: 2px;
-      flex-shrink: 0;
-    }
-    .dingtalk-chip {
-      height: 24px; padding: 0 12px; border: 0; border-radius: 12px;
-      background: transparent; color: var(--dt-text-2); font-size: 13px; cursor: pointer;
-      font-family: var(--dt-font);
-      display: inline-flex; align-items: center; gap: 3px;
-      white-space: nowrap; flex-shrink: 0;
-    }
-    .dingtalk-chip .n { font-weight: 600; }
-    .dingtalk-chip.active { background: #FFFFFF; color: var(--dt-text); font-weight: 600; box-shadow: 0 1px 3px rgba(31,35,41,.12); }
-    .dingtalk-list-actions { display: flex; gap: 6px; margin-left: auto; align-items: center; }
-    .dingtalk-chip-icon {
-      width: 26px; height: 26px; border-radius: 50%; background: #E7EAF1;
-      border: 0; display: grid; place-items: center; color: var(--dt-text-2); cursor: pointer; padding: 0;
-    }
-    .dingtalk-chip-icon:hover { background: #DCE1EA; }
-    .dingtalk-chip-icon.is-on, .dingtalk-list-nav-toggle[aria-expanded="true"] { color: var(--dt-accent); background: var(--dt-accent-soft); }
-    .dingtalk-chip-icon svg { width: 14px; height: 14px; }
-    .dingtalk-list-nav-toggle[aria-expanded="true"] { color: var(--dt-accent); background: var(--dt-accent-soft); }
-    .dingtalk-list-nav {
-      display: none !important;
-      flex-wrap: wrap;
-      gap: 6px;
-      padding: 10px 12px 10px;
-      flex-shrink: 0;
-      border-bottom: 1px solid var(--dt-border);
-    }
-    .dingtalk-list-nav.open,
-    .dingtalk-list-panel.dingtalk-list-nav-open .dingtalk-list-nav {
-      display: flex !important;
-    }
-    .dingtalk-list-nav a {
-      display: inline-flex; align-items: center;
-      height: 28px; padding: 0 10px;
-      border-radius: 14px;
-      font-size: 12px; line-height: 1;
-      color: var(--dt-text-2) !important;
-      text-decoration: none !important;
-      border: 1px solid var(--dt-border) !important;
-      background: var(--dt-bg);
-      transition: background 0.15s, color 0.15s, border-color 0.15s;
-    }
-    .dingtalk-list-nav a:hover {
-      background: var(--dt-hover);
-      color: var(--dt-text) !important;
-    }
-    .dingtalk-list-nav a.active {
-      background: var(--dt-accent-soft);
-      color: var(--dt-accent) !important;
-      border-color: #C2D4FF !important;
-      font-weight: 500;
-    }
-    .dingtalk-icon-btn {
-      width: 32px; height: 32px;
-      border: none; border-radius: 8px;
-      background: transparent; color: var(--dt-text-2);
-      cursor: pointer; display: inline-flex;
-      align-items: center; justify-content: center;
-      transition: background 0.15s;
-      padding: 0;
-    }
-    .dingtalk-icon-btn:hover { background: var(--dt-hover); }
-    .dingtalk-icon-btn svg { width: 18px; height: 18px; }
-    .dingtalk-list-body { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
-    .dingtalk-list-body::-webkit-scrollbar { width: 6px; }
-    .dingtalk-list-body::-webkit-scrollbar-thumb { background: var(--dt-border-strong); border-radius: 3px; }
-
-    .dingtalk-conv {
-      display: flex; gap: 8px;
-      padding: 7px 10px;
-      position: relative;
-      text-decoration: none !important;
-      cursor: pointer;
-      transition: background 0.15s;
-      border: none !important;
-    }
-    .dingtalk-conv:hover { background: var(--session-hover, var(--dt-hover)); }
-    .dingtalk-conv.active { background: var(--session-active, var(--dt-active)); }
-    .dingtalk-conv-avatar {
-      width: 44px; height: 44px; border-radius: 8px;
-      flex-shrink: 0; overflow: hidden;
-      display: flex; align-items: center; justify-content: center;
-      color: #fff; font-size: 15px; font-weight: 600;
-    }
-    /* 头像模板返回的图片通常是 96px；必须约束到头像框，否则会按原始尺寸溢出并被裁成放大的局部。 */
-    .dingtalk-conv-avatar img,
-    .dingtalk-chat-avatar img {
-      display: block;
-      width: 100%;
-      height: 100%;
-      max-width: 100%;
-      max-height: 100%;
-      object-fit: cover;
-    }
-    /* 伪装文字头像：保持圆形；实心 / 空心；字数 3～5 */
-    .dingtalk-conv-avatar.is-text-avatar {
-      box-sizing: border-box;
-      padding: 3px;
-      letter-spacing: 0;
-      text-align: center;
-    }
-    .dingtalk-conv-avatar .dingtalk-avatar-text {
-      line-height: 1; font-weight: 700;
-      font-size: 13px;
-    }
-    .dingtalk-conv-avatar .dingtalk-avatar-text[data-len="1"] { font-size: 14px; }
-    .dingtalk-conv-avatar.is-grid-mask {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(3, 1fr);
-      gap: 0;
-      background: #C9E7FF;
-      padding: 0;
-      overflow: hidden;
-    }
-    .dingtalk-conv-avatar.is-grid-mask > span {
-      display: flex; align-items: center; justify-content: center;
-      width: 100%; height: 100%;
-      color: #fff; font-size: 7px; font-weight: 700; line-height: 1;
-    }
-    .dingtalk-mask-avatar-toggle.is-on {
-      color: var(--dt-accent); background: var(--dt-accent-soft);
-    }
-    .dingtalk-conv-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-    .dingtalk-conv-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-    .dingtalk-conv-avatar.is-group {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      grid-template-rows: repeat(3, 1fr);
-      gap: 0;
-      background: #C9E7FF;
-      padding: 0;
-      overflow: hidden;
-    }
-    .dingtalk-conv-avatar.is-group img,
-    .dingtalk-conv-avatar.is-group span {
-      width: 100%; height: 100%; object-fit: cover; background: #D4E5FF;
-    }
-    .dingtalk-conv-title {
-      display: flex; align-items: center; gap: 6px;
-      min-width: 0; flex: 1;
-    }
-    .dingtalk-conv-name {
-      font-size: 14px; font-weight: 500; color: var(--dt-text);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      flex: 1; min-width: 0;
-    }
-    .dingtalk-conv-tag {
-      display: inline-flex; align-items: center;
-      height: 16px; padding: 0 5px; border-radius: 4px;
-      font-size: 10px; line-height: 1; white-space: nowrap; flex-shrink: 0;
-      color: #4096FF; background: #E8F3FF;
-      border: 1px solid #A8CFFF;
-    }
-    .dingtalk-conv-time { font-size: 12px; color: var(--dt-text-3); flex-shrink: 0; }
-    .dingtalk-conv-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .dingtalk-conv-msg {
-      font-size: 13px; color: var(--dt-text-3);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .dingtalk-conv-badge {
-      position: absolute; right: 12px; bottom: 12px;
-      min-width: 16px; height: 16px; padding: 0 4px;
-      background: var(--dt-danger); color: #fff;
-      font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
-      border-radius: 8px; flex-shrink: 0;
-    }
-    .dingtalk-list-status {
-      padding: 14px; text-align: center;
-      font-size: 12px; color: var(--dt-text-3);
-    }
-
-    /* ---------- 右栏：聊天详情 ---------- */
-    .dingtalk-chat-panel {
-      position: fixed;
-      top: var(--dt-header-h);
-      left: calc(var(--dt-nav) + var(--dt-nav2w) + var(--dt-strip) + var(--dt-list));
-      right: 0; bottom: 0;
-      background: var(--dt-chat-bg);
-      display: flex; flex-direction: column;
-      z-index: 420;
-      font-family: var(--dt-font);
-    }
-    .dingtalk-chat-header {
-      height: 52px; flex-shrink: 0;
-      background: #F5F7FB;
-      border-bottom: 1px solid var(--dt-border);
-      display: flex; align-items: center;
-      justify-content: space-between;
-      padding: 0 20px; gap: 12px;
-    }
-    .dingtalk-chat-titles { min-width: 0; }
-    .dingtalk-chat-title {
-      font-size: 16px; font-weight: 600; color: var(--dt-text);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .dingtalk-chat-sub { font-size: 12px; color: var(--dt-text-3); margin-top: 1px; }
-    .dingtalk-chat-actions { display: flex; gap: 4px; flex-shrink: 0; }
-    .dingtalk-chat-body {
-      flex: 1; overflow-y: auto;
-      padding: 20px 24px;
-      display: flex; flex-direction: column; gap: 16px;
-      overscroll-behavior: contain;
-    }
-    .dingtalk-chat-body::-webkit-scrollbar { width: 6px; }
-    .dingtalk-chat-body::-webkit-scrollbar-thumb { background: var(--dt-border-strong); border-radius: 3px; }
-
-    .dingtalk-msg { display: flex; gap: 10px; max-width: 78%; }
-    .dingtalk-msg-other { align-self: flex-start; }
-    .dingtalk-msg-me { align-self: flex-end; flex-direction: row-reverse; }
-    .dingtalk-msg-avatar {
-      width: 36px; height: 36px; border-radius: 8px;
-      flex-shrink: 0; overflow: hidden;
-      display: flex; align-items: center; justify-content: center;
-      color: #fff; font-size: 14px; font-weight: 600;
-    }
-    .dingtalk-msg-avatar img { width: 100%; height: 100%; object-fit: cover; }
-    .dingtalk-chat-panel [data-user-card],
-    .dingtalk-member-panel [data-user-card] { cursor: pointer; }
-    .dingtalk-chat-panel [data-user-card]:focus-visible,
-    .dingtalk-member-panel [data-user-card]:focus-visible {
-      outline: 2px solid var(--dt-accent);
-      outline-offset: 2px;
-    }
-    .dingtalk-topic-bookmark.is-bookmarked {
-      color: var(--dt-accent);
-      background: var(--dt-accent-soft);
-    }
-    .dingtalk-topic-bookmark.is-bookmarked svg path { fill: currentColor; }
-    .dingtalk-chat-panel[data-empty="1"] .dingtalk-topic-bookmark { display: none; }
-    .dingtalk-msg-content { min-width: 0; display: flex; flex-direction: column; position: relative; }
-    .dingtalk-msg-me .dingtalk-msg-content { align-items: flex-end; }
-    .dingtalk-msg-name { font-size: 12px; color: var(--dt-text-3); margin-bottom: 4px; }
-    .dingtalk-msg-me .dingtalk-msg-name { display: none; }
-    .dingtalk-reply-reference {
-      display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 6px;
-      max-width: 420px; margin: 0 0 5px; padding: 5px 8px;
-      color: var(--dt-text-2) !important; background: rgba(22, 119, 255, .09);
-      border-left: 2px solid var(--dt-accent); border-radius: 3px;
-      text-align: left; text-decoration: none !important; cursor: pointer;
-    }
-    .dingtalk-reply-reference:hover { background: rgba(22, 119, 255, .15); }
-    .dingtalk-reply-reference:focus-visible { outline: 2px solid var(--dt-accent); outline-offset: 2px; }
-    .dingtalk-reply-reference svg {
-      grid-row: 1 / span 2; width: 15px; height: 15px; margin-top: 1px; color: var(--dt-accent);
-    }
-    .dingtalk-reply-reference-label {
-      min-width: 0; overflow: hidden; color: var(--dt-accent);
-      font-size: 11px; font-weight: 600; line-height: 16px; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .dingtalk-reply-reference-preview {
-      min-width: 0; overflow: hidden; color: var(--dt-text-3);
-      font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap;
-    }
-    .dingtalk-msg.is-reply-target .dingtalk-msg-bubble {
-      outline: 2px solid var(--dt-accent); outline-offset: 3px;
-    }
-    .dingtalk-msg-bubble {
-      padding: 10px 14px;
-      font-size: 14px; line-height: 1.6;
-      color: var(--dt-text);
-      word-break: break-word;
-      overflow-wrap: anywhere;
-    }
-    .dingtalk-msg-other .dingtalk-msg-bubble {
-      background: var(--dt-bubble-other);
-      border-radius: 8px;
-      box-shadow: 0 1px 0 rgba(0,0,0,.03);
-    }
-    .dingtalk-msg-me .dingtalk-msg-bubble {
-      background: var(--dt-bubble-me);
-      border-radius: 8px;
-    }
-    .dingtalk-msg-bubble p { margin: 0 0 8px; }
-    .dingtalk-msg-bubble p:last-child { margin-bottom: 0; }
-    .dingtalk-msg-bubble img { max-width: 100%; border-radius: 6px; }
-    .dingtalk-msg-bubble img:not(.emoji):not(.site-icon) { cursor: zoom-in; }
-    .dingtalk-msg-bubble pre {
-      background: rgba(127,127,127,0.12);
-      padding: 8px 10px; border-radius: 6px;
-      overflow-x: auto; font-size: 13px;
-    }
-    .dingtalk-msg-bubble code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .dingtalk-msg-bubble blockquote {
-      margin: 0 0 8px; padding: 4px 10px;
-      border-left: 3px solid var(--dt-accent);
-      background: rgba(51,112,255,0.06);
-      border-radius: 0 6px 6px 0;
-    }
-    .dingtalk-msg-bubble a { color: var(--dt-accent); }
-    .dingtalk-msg-meta {
-      font-size: 11px; color: var(--dt-text-3);
-      margin-top: 4px; display: flex; gap: 8px; align-items: center;
-    }
-    .dingtalk-msg-time-sep {
-      align-self: center;
-      font-size: 12px; color: var(--dt-text-3);
-      padding: 2px 10px;
-    }
-    .dingtalk-msg-tools {
-      position: absolute; top: -14px; right: 0; z-index: 5;
-      display: flex; align-items: center; gap: 2px;
-      background: var(--dt-bg);
-      border: 1px solid var(--dt-border);
-      border-radius: 8px;
-      padding: 2px;
-      box-shadow: 0 2px 8px rgba(31, 35, 41, 0.1);
-      opacity: 0; visibility: hidden;
-      transition: opacity 0.15s ease;
-    }
-    .dingtalk-msg:hover .dingtalk-msg-tools { opacity: 1; visibility: visible; }
-    .dingtalk-msg-me .dingtalk-msg-tools { right: auto; left: 0; }
-    .dingtalk-msg-tool {
-      width: 26px; height: 26px;
-      display: flex; align-items: center; justify-content: center;
-      border: none; background: transparent; cursor: pointer;
-      border-radius: 6px; color: var(--dt-text-2);
-      padding: 0;
-    }
-    .dingtalk-msg-tool svg { width: 15px; height: 15px; }
-    .dingtalk-msg-tool:hover { background: var(--dt-hover); color: var(--dt-accent); }
-    .dingtalk-msg-tool.liked,
-    .dingtalk-msg-tool.bookmarked { color: var(--dt-accent); }
-    .dingtalk-msg-tool.bookmarked svg path { fill: currentColor; }
-
-    .dingtalk-chat-empty, .dingtalk-chat-error, .dingtalk-chat-loading {
-      margin: auto;
-      display: flex; flex-direction: column;
-      align-items: center; gap: 10px;
-      color: var(--dt-text-3); font-size: 14px;
-      text-align: center; padding: 40px 20px;
-    }
-    .dingtalk-chat-empty svg, .dingtalk-chat-error svg {
-      width: 56px; height: 56px; opacity: 0.5;
-    }
-    .dingtalk-empty-btn {
-      margin-top: 6px;
-      border: 1px solid var(--dt-border-strong);
-      background: var(--dt-bg); color: var(--dt-text-2);
-      border-radius: 6px; height: 32px; padding: 0 14px;
-      font-size: 13px; cursor: pointer; font-family: var(--dt-font);
-    }
-    .dingtalk-empty-btn:hover { background: var(--dt-hover); }
-
-    /* ---------- 钉钉 composer：白卡片，输入区 + 下方工具行 + 发送钮 ---------- */
-    .dingtalk-composer {
-      background: transparent; border-top: none;
-      padding: 4px 12px 12px; flex-shrink: 0;
-    }
-    .dingtalk-composer-card {
-      background: #FFFFFF;
-      border: 1px solid var(--dt-border);
-      border-radius: 12px;
-      cursor: pointer;
-      transition: border-color 0.15s, box-shadow 0.15s;
-    }
-    .dingtalk-composer-card:hover {
-      border-color: #C2D4FF;
-      box-shadow: 0 2px 10px rgba(26,135,255,.08);
-    }
-    .dingtalk-composer-tools {
-      display: flex; align-items: center; gap: 0; padding: 0 8px 6px;
-    }
-    .dingtalk-composer-tools .dingtalk-icon-btn { width: 28px; height: 28px; }
-    .dingtalk-composer-tools .spacer { flex: 1; }
-    .dingtalk-composer-tools .hint { font-size: 11px; color: var(--dt-text-4); margin-right: 8px; }
-    .dingtalk-image-input {
-      position: absolute !important;
-      width: 1px !important;
-      height: 1px !important;
-      opacity: 0 !important;
-      overflow: hidden !important;
-      pointer-events: none !important;
-    }
-    .dingtalk-send-btn {
-      height: 26px; padding: 0 14px; border: 0; border-radius: 5px;
-      background: #C5C9D0; color: #fff; font-size: 12px; cursor: pointer;
-      font-family: var(--dt-font);
-    }
-    .dingtalk-chat-tools { margin-left: auto; display: flex; gap: 2px; }
-    .dingtalk-chat-tools .dingtalk-icon-btn { width: 32px; height: 32px; position: relative; }
-    .dingtalk-chat-tools .dot,
-    .dingtalk-composer-tools .dot {
-      position: absolute; top: 6px; right: 6px; width: 6px; height: 6px;
-      background: var(--dt-danger); border-radius: 50%;
-    }
-    .dingtalk-composer-tools .dingtalk-icon-btn { position: relative; }
-
-    /* ---------- 输入区：钉钉外观，内容同步给后台原生 composer ---------- */
-    .dingtalk-chat-compose {
-      position: relative;
-      z-index: 430;
-      flex-shrink: 0;
-      margin: 0;
-      min-height: 64px;
-      height: auto;
-      border: 0;
-      border-radius: 0;
-      background: transparent;
-      color: var(--dt-text-4);
-      display: flex; align-items: flex-start; gap: 8px;
-      padding: 10px 14px 4px;
-      cursor: text;
-      font-size: 14px;
-      font-family: var(--dt-font);
-      transition: color 0.15s;
-      pointer-events: auto !important;
-      width: 100%;
-      text-align: left;
-    }
-    .dingtalk-chat-compose:hover { color: var(--dt-text-1); }
-    .dingtalk-chat-compose.busy { color: var(--dt-accent); }
-    .dingtalk-chat-compose.error { color: var(--dt-danger); }
-    .dingtalk-chat-compose svg { width: 16px; height: 16px; flex-shrink: 0; }
-    .dingtalk-chat-panel[data-empty="1"] .dingtalk-composer { display: none; }
-
-    /* 锁定态：原生主区不要抢走点击；原生 composer 仅作为后台提交引擎 */
-    .${ROOT_CLASS}.${LOCK_CLASS} #main-outlet-wrapper,
-    .${ROOT_CLASS}.${LOCK_CLASS} #main-outlet {
-      pointer-events: none !important;
-    }
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control:not(.open):not(.fullscreen):not(.edit-title) {
-      display: none !important;
-      pointer-events: none !important;
-      z-index: 0 !important;
-    }
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.open,
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.edit-title,
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.fullscreen {
-      display: block !important;
-      position: fixed !important;
-      inset: 0 auto auto -10000px !important;
-      width: 2px !important;
-      min-width: 0 !important;
-      max-width: 2px !important;
-      height: 2px !important;
-      min-height: 0 !important;
-      max-height: 2px !important;
-      overflow: hidden !important;
-      opacity: 0 !important;
-      visibility: hidden !important;
-      user-select: none !important;
-      clip-path: inset(50%) !important;
-      pointer-events: none !important;
-      box-shadow: none !important;
-    }
-    /* 原生编辑器可能把补全菜单挂到 body；IM 输入框不应被这些浮层打断。 */
-    .${ROOT_CLASS}.${LOCK_CLASS} .autocomplete,
-    .${ROOT_CLASS}.${LOCK_CLASS} .autocomplete-container,
-    .${ROOT_CLASS}.${LOCK_CLASS} .d-editor-popup,
-    .${ROOT_CLASS}.${LOCK_CLASS} .tag-chooser {
-      display: none !important;
-      visibility: hidden !important;
-      pointer-events: none !important;
-    }
-
-    /* ---------- native 模式悬浮恢复钮 ---------- */
-    .dingtalk-mode-fab {
-      position: fixed; right: 20px; bottom: 20px; z-index: 10000;
-      width: 44px; height: 44px; border-radius: 50%;
-      background: #1677FF; color: #fff; border: none; cursor: pointer;
-      display: flex; align-items: center; justify-content: center;
-      box-shadow: 0 4px 14px rgba(51,112,255,0.4);
-    }
-    .dingtalk-mode-fab svg { width: 22px; height: 22px; }
-
-    /* ---------- 聊天图片预览 ---------- */
-    html.dingtalk-image-viewer-open,
-    html.dingtalk-image-viewer-open body { overflow: hidden !important; }
-    .dingtalk-image-viewer,
-    .dingtalk-image-viewer * { box-sizing: border-box; }
-    .dingtalk-image-viewer[hidden] { display: none !important; }
-    .dingtalk-image-viewer {
-      position: fixed;
-      inset: 0;
-      z-index: 2147483000;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: rgba(10, 18, 29, .88);
-      backdrop-filter: blur(3px);
-      font-family: var(--dt-font);
-    }
-    .dingtalk-image-viewer-stage {
-      position: absolute;
-      inset: 70px 32px 56px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .dingtalk-image-viewer-image {
-      display: block;
-      max-width: 100%;
-      max-height: 100%;
-      border-radius: 6px;
-      object-fit: contain;
-      box-shadow: 0 18px 60px rgba(0, 0, 0, .42);
-      transform: scale(var(--dingtalk-image-viewer-scale, 1));
-      transform-origin: center;
-      transition: transform 80ms ease-out;
-      user-select: none;
-      -webkit-user-drag: none;
-      will-change: transform;
-    }
-    .dingtalk-image-viewer-close {
-      position: fixed;
-      top: 20px;
-      right: 24px;
-      z-index: 2;
-      height: 40px;
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      padding: 0 14px;
-      border: 1px solid rgba(255, 255, 255, .28);
-      border-radius: 8px;
-      background: rgba(255, 255, 255, .13);
-      color: #FFFFFF;
-      font: 13px var(--dt-font);
-      cursor: pointer;
-    }
-    .dingtalk-image-viewer-close:hover,
-    .dingtalk-image-viewer-close:focus-visible {
-      outline: none;
-      background: rgba(255, 255, 255, .24);
-    }
-    .dingtalk-image-viewer-close b { font-size: 24px; font-weight: 300; line-height: 1; }
-    .dingtalk-image-viewer-zoom {
-      position: fixed;
-      top: 20px;
-      left: 24px;
-      z-index: 2;
-      height: 40px;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 0 13px;
-      border: 1px solid rgba(255, 255, 255, .18);
-      border-radius: 8px;
-      background: rgba(0, 0, 0, .28);
-      color: rgba(255, 255, 255, .68);
-      font-size: 12px;
-      pointer-events: none;
-    }
-    .dingtalk-image-viewer-zoom strong {
-      min-width: 38px;
-      color: #FFFFFF;
-      font-size: 13px;
-      font-variant-numeric: tabular-nums;
-      text-align: right;
-    }
-    .dingtalk-image-viewer-caption {
-      position: fixed;
-      left: 24px;
-      right: 24px;
-      bottom: 18px;
-      overflow: hidden;
-      color: rgba(255, 255, 255, .78);
-      font-size: 12px;
-      text-align: center;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-      pointer-events: none;
-    }
-
-    /* ---------- splash ---------- */
-    .${ROOT_CLASS} #d-splash { background: var(--dt-bg) !important; }
-    .${ROOT_CLASS} #d-splash .preloader-image { display: none !important; }
-    .${ROOT_CLASS} #d-splash .splash-logo-container {
-      width: 96px !important; height: 96px !important;
-      background-image: var(--dt-splash-logo) !important;
-      background-size: contain !important;
-      background-repeat: no-repeat !important;
-      animation: none !important;
-    }
-    .${ROOT_CLASS} #d-splash .dots { background-color: #1677FF !important; filter: none !important; }
-
-    /* ---------- 窄屏降级 ---------- */
-    @media (max-width: 1280px) {
-      .${ROOT_CLASS} { --dt-list: 250px; }
-    }
-    @media (max-width: 1000px) {
-      .${ROOT_CLASS} { --dt-nav2w: 0px !important; --dt-strip: 0px !important; }
-      .dingtalk-strip { display: none; }
-      .${ROOT_CLASS}.${LOCK_CLASS} .dingtalk-list-panel { width: calc(100% - var(--dt-nav)); left: var(--dt-nav); }
-      .${ROOT_CLASS}.${LOCK_CLASS}.dingtalk-topic-open .dingtalk-list-panel { display: none; }
-      .${ROOT_CLASS}.${LOCK_CLASS}:not(.dingtalk-topic-open) .dingtalk-chat-panel { display: none; }
-      .${ROOT_CLASS}.${LOCK_CLASS} .dingtalk-chat-panel { left: var(--dt-nav); }
-      .dingtalk-image-viewer-stage { inset: 68px 12px 44px; }
-      .dingtalk-image-viewer-close { top: 14px; right: 14px; }
-      .dingtalk-image-viewer-zoom { top: 14px; left: 14px; }
-    }
-  `;
-
-  /* 钉钉经典桌面端视觉层。交互逻辑与 Discourse 数据层保持独立。 */
-  const DINGTALK_REFINEMENTS = String.raw`
-    .${ROOT_CLASS} {
-      --dt-blue: #1677FF;
-      --dt-blue-hover: #0958D9;
-      --dt-blue-soft: #E6F4FF;
-      --dt-blue-chip: #BAE0FF;
-      --dt-title: #171B23;
-      --dt-accent: #1677FF;
-      --dt-accent-soft: #E6F4FF;
-      --dt-nav2-bg: #FFFFFF;
-      --dt-nav2-border: #E5E7EB;
-      --dt-text: #171B23;
-      --dt-text-2: #484B51;
-      --dt-text-3: #8A8F99;
-      --dt-text-4: #B0B4BE;
-      --dt-bg: #FFFFFF;
-      --dt-chat-bg: #F5F6F7;
-      --dt-hover: #F2F3F5;
-      --dt-active: #E6F4FF;
-      --dt-bubble-other: #FFFFFF;
-      --dt-bubble-me: #DCEEFF;
-      --dt-border: #E5E7EB;
-      --dt-border-strong: #D5D8DE;
-      --dt-danger: #FF4D4F;
-      --dt-rail-bg: #F5F6F7;
-      --dt-nav: ${RAIL_WIDTH}px;
-      --dt-list: ${LIST_WIDTH}px;
-      --dt-header-h: 0px;
-      --dt-font: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-      --radius: 8px;
-    }
-
-    .dingtalk-titlebar { display: none !important; }
-
-    /* 浅色图标 rail */
-    .dingtalk-rail {
-      top: 0;
-      padding: 14px 0 8px;
-      overflow: hidden;
-      background: #F5F6F7;
-      border-right: 1px solid #E5E7EB;
-    }
-    .dingtalk-rail-head {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 11px;
-      width: 100%;
-      padding: 0 0 8px;
-    }
-    .dingtalk-rail-head .me-chip {
-      position: relative;
-      width: 38px;
-      height: 38px;
-      flex: 0 0 auto;
-    }
-    .dingtalk-rail .dingtalk-rail-avatar {
-      width: 38px;
-      height: 38px;
-      border-radius: 8px;
-      background: #1677FF;
-      box-shadow: none;
-    }
-    .dingtalk-rail .dingtalk-rail-avatar.is-notif-pinned {
-      box-shadow: 0 0 0 2px #F5F6F7, 0 0 0 4px #1677FF;
-    }
-    .dingtalk-rail .dingtalk-rail-avatar-badge {
-      top: -7px;
-      right: -9px;
-      box-shadow: 0 0 0 2px #F5F6F7;
-    }
-    .dingtalk-rail-org-chip {
-      width: 32px;
-      height: 32px;
-      justify-content: center;
-      margin: 0;
-      padding: 0;
-      border-radius: 6px;
-      background: rgba(22, 119, 255, .08);
-    }
-    .dingtalk-rail-org-chip:hover { background: rgba(22, 119, 255, .14); }
-    .dingtalk-rail-org-logo {
-      width: 26px;
-      height: 26px;
-      border-radius: 6px;
-      background: #1677FF;
-      font-size: 10px;
-    }
-    .dingtalk-rail-org-name,
-    .dingtalk-rail-org-chip > svg { display: none; }
-    .dingtalk-rail-items {
-      gap: 2px;
-      padding: 4px 5px;
-      overflow-x: hidden;
-    }
-    .dingtalk-rail-item {
-      height: 52px;
-      flex: 0 0 52px;
-      flex-direction: column;
-      justify-content: center;
-      gap: 3px;
-      padding: 5px 2px;
-      border-radius: 4px;
-      color: #AEB2B9;
-      font-size: 10px;
-      line-height: 1.15;
-      text-align: center;
-    }
-    .dingtalk-rail-item svg {
-      width: 21px;
-      height: 21px;
-      color: #B9BDC4;
-    }
-    .dingtalk-rail-item:hover { background: rgba(22, 119, 255, .08); }
-    .dingtalk-rail-item.active,
-    .dingtalk-rail-more.is-on {
-      color: #1677FF;
-      background: #E6F4FF;
-      box-shadow: none;
-    }
-    .dingtalk-rail-item.active svg,
-    .dingtalk-rail-more.is-on svg { color: #1677FF; }
-    .dingtalk-rail-item.active::before {
-      content: "";
-      position: absolute;
-      left: -5px;
-      top: 14px;
-      width: 3px;
-      height: 24px;
-      border-radius: 0 2px 2px 0;
-      background: #1677FF;
-    }
-    .dingtalk-rail-bottom { padding: 3px 5px 0; }
-    .dingtalk-rail-badge {
-      top: 2px;
-      left: auto;
-      right: 3px;
-      box-shadow: 0 0 0 2px #F5F6F7;
-    }
-    .dingtalk-rail-resizer { display: none !important; }
-
-    /* 通知浮层从头像右侧展开 */
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {
-      left: 62px !important;
-      top: 10px !important;
-      border: 1px solid #E1E1E1 !important;
-      border-radius: 6px !important;
-      box-shadow: 0 10px 32px rgba(0, 0, 0, .2) !important;
-    }
-
-    /* 会话栏 */
-    .dingtalk-list-panel {
-      top: 0;
-      background: #F2F2F2;
-      border-right-color: #D5D5D5;
-    }
-    .dingtalk-list-search {
-      height: 60px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 12px 10px 8px;
-      flex: 0 0 60px;
-    }
-    .dingtalk-list-search form {
-      height: 30px;
-      min-width: 0;
-      flex: 1;
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 0 9px;
-      border-radius: 4px;
-      background: #E2E2E2;
-      color: #8B8B8B;
-    }
-    .dingtalk-list-search form:focus-within {
-      background: #FFFFFF;
-      box-shadow: inset 0 0 0 1px #AFCDF5;
-    }
-    .dingtalk-list-search svg { width: 15px; height: 15px; flex: 0 0 auto; }
-    .dingtalk-list-search input {
-      width: 100%;
-      height: 100%;
-      padding: 0;
-      border: 0;
-      outline: 0;
-      background: transparent;
-      color: #202020;
-      font: 12px var(--dt-font);
-    }
-    .dingtalk-list-search input::placeholder { color: #8C8C8C; }
-    .dingtalk-list-add {
-      width: 30px;
-      height: 30px;
-      display: grid;
-      place-items: center;
-      flex: 0 0 auto;
-      padding: 0;
-      border: 0;
-      border-radius: 4px;
-      background: #DFDFDF;
-      color: #555;
-      cursor: pointer;
-    }
-    .dingtalk-list-add:hover { background: #D4D4D4; }
-    .dingtalk-list-add svg { width: 17px; height: 17px; }
-    .dingtalk-list-header {
-      height: 40px;
-      padding: 0 10px;
-      border-bottom: 1px solid #E2E2E2;
-    }
-    .dingtalk-list-chips {
-      gap: 16px;
-      padding: 0;
-      background: transparent;
-      border-radius: 0;
-    }
-    .dingtalk-chip {
-      position: relative;
-      height: 39px;
-      padding: 0 2px;
-      border-radius: 0;
-      color: #707070;
-    }
-    .dingtalk-chip.active {
-      color: #191919;
-      background: transparent;
-      box-shadow: none;
-    }
-    .dingtalk-chip.active::after {
-      content: "";
-      position: absolute;
-      left: 5px;
-      right: 5px;
-      bottom: 0;
-      height: 2px;
-      background: #1677FF;
-    }
-    .dingtalk-chip-icon { background: transparent; border-radius: 4px; }
-    .dingtalk-chip-icon:hover { background: #E3E3E3; }
-    .dingtalk-conv {
-      min-height: 62px;
-      gap: 10px;
-      padding: 9px 11px;
-    }
-    .dingtalk-conv:hover { background: #E5E5E5; }
-    .dingtalk-conv.active { background: #D5D5D5; }
-    .dingtalk-conv-avatar {
-      width: 42px;
-      height: 42px;
-      border-radius: 4px;
-    }
-    .dingtalk-conv-avatar.is-group,
-    .dingtalk-conv-avatar.is-grid-mask { gap: 1px; padding: 1px; background: #FFFFFF; }
-    .dingtalk-conv-info { justify-content: center; gap: 5px; }
-    .dingtalk-conv-name { font-size: 13px; font-weight: 400; }
-    .dingtalk-conv-msg,
-    .dingtalk-conv-time { font-size: 11px; }
-    .dingtalk-conv-tag {
-      color: #1677FF;
-      background: #E8F2FF;
-      border-color: #BDD8FA;
-    }
-
-    /* 聊天区 */
-    .dingtalk-chat-panel { top: 0; background: #F5F5F5; }
-    .dingtalk-chat-header {
-      height: 62px;
-      padding: 0 22px;
-      background: #F5F5F5;
-      border-bottom-color: #E2E2E2;
-    }
-    .dingtalk-chat-title { font-size: 15px; font-weight: 500; }
-    .dingtalk-chat-sub { color: #999; }
-    .dingtalk-chat-avatar { border-radius: 4px; }
-    .dingtalk-chat-body { padding: 22px 30px; gap: 18px; }
-    .dingtalk-msg { max-width: min(76%, 820px); gap: 11px; }
-    .dingtalk-msg-avatar {
-      width: 38px;
-      height: 38px;
-      border-radius: 4px;
-    }
-    .dingtalk-msg-name { margin-bottom: 5px; color: #999; }
-    .dingtalk-msg-bubble {
-      position: relative;
-      padding: 9px 12px;
-      border-radius: 4px !important;
-      font-size: 14px;
-      line-height: 1.62;
-      box-shadow: none !important;
-    }
-    .dingtalk-msg-other .dingtalk-msg-bubble::before,
-    .dingtalk-msg-me .dingtalk-msg-bubble::before {
-      content: "";
-      position: absolute;
-      top: 12px;
-      width: 0;
-      height: 0;
-      border-top: 6px solid transparent;
-      border-bottom: 6px solid transparent;
-    }
-    .dingtalk-msg-other .dingtalk-msg-bubble::before {
-      left: -7px;
-      border-right: 8px solid #FFFFFF;
-    }
-    .dingtalk-msg-me .dingtalk-msg-bubble::before {
-      right: -7px;
-      border-left: 8px solid #1677FF;
-    }
-    .dingtalk-msg-bubble blockquote {
-      border-left-color: #1677FF;
-      background: rgba(38, 126, 240, .06);
-    }
-    .dingtalk-msg-meta { color: #AAA; }
-    .dingtalk-msg-tools { border-radius: 4px; }
-
-    /* 钉钉底部编辑区 */
-    .dingtalk-composer {
-      min-height: 142px;
-      padding: 0;
-      background: #FFFFFF;
-      border-top: 1px solid #DFDFDF;
-    }
-    .dingtalk-composer-card {
-      min-height: 141px;
-      display: flex;
-      flex-direction: column;
-      border: 0;
-      border-radius: 0;
-      background: #FFFFFF;
-    }
-    .dingtalk-composer-card:hover { border: 0; box-shadow: none; }
-    .dingtalk-chat-compose {
-      order: 2;
-      min-height: 82px;
-      padding: 7px 18px;
-      color: #B1B1B1;
-    }
-    .dingtalk-composer-tools {
-      order: 1;
-      padding: 7px 13px 0;
-    }
-    .dingtalk-send-btn {
-      order: 3;
-      align-self: flex-end;
-      margin: auto 18px 12px 0;
-      height: 28px;
-      padding: 0 18px;
-      color: #777;
-      background: #F0F0F0;
-      border: 1px solid #DEDEDE;
-    }
-    .dingtalk-mode-fab {
-      background: #1677FF;
-      border-radius: 6px;
-      box-shadow: 0 5px 18px rgba(38, 126, 240, .32);
-    }
-    .${ROOT_CLASS} #d-splash .dots { background-color: #1677FF !important; }
-
-    @media (max-width: 1280px) {
-      .${ROOT_CLASS} { --dt-list: 280px; }
-    }
-    @media (max-width: 1000px) {
-      .${ROOT_CLASS}.${LOCK_CLASS} .dingtalk-chat-panel { left: var(--dt-nav); }
-    }
-  `;
-
-  /* 钉钉 7.x：以 2026 年桌面客户端展开导航版为视觉基准。 */
-  const DINGTALK_LATEST_REFINEMENTS = String.raw`
-    .${ROOT_CLASS} {
-      --dt-blue: #1677FF;
-      --dt-blue-hover: #0958D9;
-      --dt-blue-soft: #E6F4FF;
-      --dt-accent: #1677FF;
-      --dt-accent-soft: #E6F4FF;
-      --dt-text: #171B23;
-      --dt-text-2: #484B51;
-      --dt-text-3: #8A8F99;
-      --dt-text-4: #B0B4BE;
-      --dt-chat-bg: #F5F6F7;
-      --dt-hover: #F2F3F5;
-      --dt-active: #E6F4FF;
-      --dt-bubble-other: #FFFFFF;
-      --dt-bubble-me: #DCEEFF;
-      --dt-border: #E5E7EB;
-      --dt-border-strong: #D5D8DE;
-      --dt-rail-bg: #F5F6F7;
-      --dt-nav: ${RAIL_WIDTH}px;
-      --dt-list: ${LIST_WIDTH}px;
-      --dt-members: ${MEMBER_WIDTH}px;
-      --dt-font: "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", -apple-system, sans-serif;
-    }
-
-    /* 左侧窄图标导航（钉钉 7.x：浅灰底、图标居中） */
-    .dingtalk-rail {
-      top: 0;
-      padding: 10px 0 8px;
-      align-items: center;
-      overflow: hidden;
-      background: #F5F6F7;
-      border-right: 1px solid #E5E7EB;
-      color: #484B51;
-    }
-    .dingtalk-rail-head {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 0;
-      padding: 2px 0 10px;
-      flex: 0 0 auto;
-    }
-    .dingtalk-rail-head .me-chip { width: 34px; height: 34px; flex: 0 0 34px; }
-    .dingtalk-rail .dingtalk-rail-avatar {
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      font-size: 12px;
-    }
-    .dingtalk-current-user-name {
-      display: none;
-    }
-    .dingtalk-rail-org-chip[hidden] { display: none !important; }
-    .dingtalk-rail-items {
-      flex: 0 0 auto;
-      width: 100%;
-      gap: 2px;
-      padding: 2px 0 8px;
-      overflow: visible;
-    }
-    .dingtalk-rail-item {
-      width: 38px;
-      height: 38px;
-      min-height: 38px;
-      flex: 0 0 38px;
-      flex-direction: column;
-      justify-content: center;
-      gap: 0;
-      padding: 0;
-      margin: 0 auto;
-      border-radius: 10px;
-      color: #5F6570;
-      font-size: 0;
-      line-height: 1;
-      text-align: center;
-    }
-    .dingtalk-rail-item > span { display: none; }
-    .dingtalk-rail-item svg { width: 21px; height: 21px; color: #7A8190; }
-    .dingtalk-rail-item:hover { background: rgba(22, 119, 255, .08); }
-    .dingtalk-rail-item.active,
-    .dingtalk-rail-more.is-on {
-      color: #1677FF;
-      background: #E6F4FF;
-      box-shadow: none;
-    }
-    .dingtalk-rail-item.active svg,
-    .dingtalk-rail-more.is-on svg { color: #1677FF; }
-    .dingtalk-rail-item.active::before { display: none; }
-    .dingtalk-rail-badge {
-      top: 0;
-      left: 26px;
-      right: auto;
-      height: 16px;
-      min-width: 16px;
-      line-height: 16px;
-      border-radius: 8px;
-      border: 2px solid #F5F6F7;
-      box-shadow: none;
-      background-clip: padding-box;
-    }
-    .dingtalk-rail-dot {
-      position: absolute;
-      right: 5px;
-      top: 5px;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: #FF574F;
-    }
-    /* 窄图标栏：会话分组行收起（分组筛选在会话列表顶部 chips 保留） */
-    .dingtalk-rail-groups { display: none; }
-    .dingtalk-rail-bottom { padding: 4px 0 6px; display: flex; justify-content: center; }
-    .dingtalk-rail-bottom .dingtalk-rail-item { color: #5F6570; }
-    /* 钉钉 7.x rail 固定宽度：禁用拖宽 */
-    .dingtalk-rail-resizer { display: none !important; }
-    /* 原生“更多”菜单以内联浮层挂在侧栏中，必须覆盖侧栏的透明背景重置。 */
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content {
-      z-index: 1200 !important;
-      isolation: isolate;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content .fk-d-menu__inner-content,
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content > .dropdown-menu {
-      min-width: 210px;
-      overflow: hidden;
-      background-color: #FFFFFF !important;
-      border-color: #D6DEE8 !important;
-      box-shadow: 0 8px 24px rgba(44, 71, 105, .18) !important;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu {
-      display: flex !important;
-      flex-direction: column !important;
-      width: 100%;
-      margin: 0 !important;
-      background-color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu__item {
-      position: relative !important;
-      display: flex !important;
-      min-height: 32px !important;
-      flex: 0 0 auto !important;
-    }
-    html.${ROOT_CLASS} body .sidebar-wrapper .sidebar-more-section-content .sidebar-section-link {
-      position: relative !important;
-      display: flex !important;
-      min-height: 32px !important;
-      align-items: center !important;
-    }
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.revamped.menu-panel.dingtalk-user-menu-float,
-    .${ROOT_CLASS}.dingtalk-notif-open .user-menu.menu-panel.dingtalk-user-menu-float {
-      left: calc(var(--dt-nav) + 8px) !important;
-      top: 10px !important;
-    }
-
-    /* 会话列表 */
-    .dingtalk-list-panel {
-      top: 0;
-      background: #F4F7FB;
-      border-right-color: #D6DEE8;
-    }
-    .dingtalk-list-search {
-      height: 62px;
-      flex: 0 0 62px;
-      padding: 14px 16px 10px;
-      gap: 8px;
-    }
-    .dingtalk-list-search form {
-      height: 34px;
-      padding: 0 11px;
-      margin: 0 !important;
-      border: 0 !important;
-      border-radius: 7px;
-      background: #E5EAF0;
-      box-shadow: none;
-      box-sizing: border-box;
-    }
-    .dingtalk-list-search form:focus-within {
-      background: #FFFFFF;
-      box-shadow: inset 0 0 0 1px #A9C9F6;
-    }
-    .dingtalk-list-search form > input[type="search"] {
-      appearance: none !important;
-      -webkit-appearance: none !important;
-      display: block;
-      min-width: 0 !important;
-      width: 100% !important;
-      height: 100% !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      border: 0 !important;
-      border-radius: 0 !important;
-      outline: 0 !important;
-      background: transparent !important;
-      box-shadow: none !important;
-      color: #26384E !important;
-      font-family: var(--dt-font) !important;
-      font-size: 13px !important;
-      font-weight: 400 !important;
-      line-height: normal !important;
-    }
-    .dingtalk-list-search form > input[type="search"]::-webkit-search-decoration,
-    .dingtalk-list-search form > input[type="search"]::-webkit-search-cancel-button {
-      display: none !important;
-      appearance: none !important;
-      -webkit-appearance: none !important;
-    }
-    .dingtalk-list-add {
-      width: 34px;
-      height: 34px;
-      border-radius: 7px;
-      background: #E5EAF0;
-    }
-    .dingtalk-list-header { display: none !important; }
-    .dingtalk-list-nav {
-      position: absolute;
-      top: 58px;
-      left: 10px;
-      right: 10px;
-      z-index: 5;
-      border: 1px solid #DCE3EC;
-      border-radius: 8px;
-      background: #FFFFFF;
-      box-shadow: 0 8px 24px rgba(44, 71, 105, .16);
-    }
-    .dingtalk-conv {
-      min-height: 62px;
-      gap: 10px;
-      padding: 8px 13px;
-      border-radius: 0;
-    }
-    .dingtalk-conv:hover { background: #E8EEF6; }
-    .dingtalk-conv.active { background: #4B8FF7; }
-    .dingtalk-conv-avatar { width: 42px; height: 42px; border-radius: 6px; }
-    .dingtalk-conv-info { justify-content: center; gap: 4px; }
-    .dingtalk-conv-name { color: #1B2A3B; font-size: 13px; font-weight: 500; }
-    .dingtalk-conv-msg,
-    .dingtalk-conv-time { color: #8A98AA; font-size: 11px; }
-    .dingtalk-conv.active .dingtalk-conv-name,
-    .dingtalk-conv.active .dingtalk-conv-msg,
-    .dingtalk-conv.active .dingtalk-conv-time { color: #FFFFFF !important; }
-    .dingtalk-conv.active .dingtalk-conv-tag {
-      color: #FFFFFF;
-      border-color: rgba(255,255,255,.45);
-      background: rgba(255,255,255,.18);
-    }
-    .dingtalk-conv-tag {
-      color: #2C79E9;
-      border-color: #B8D5FA;
-      background: #E8F2FF;
-    }
-    .dingtalk-list-resizer { top: 0; }
-
-    /* 聊天主区 */
-    .dingtalk-chat-panel {
-      top: 0;
-      right: 0;
-      background: #F1F4F8;
-      transition: right .16s ease;
-    }
-    .${ROOT_CLASS}.dingtalk-members-open .dingtalk-chat-panel { right: var(--dt-members); }
-    .dingtalk-chat-header {
-      height: 80px;
-      padding: 0 17px;
-      background: #FFFFFF;
-      border-bottom-color: #DCE3EB;
-    }
-    .dingtalk-chat-avatar { display: none !important; }
-    .dingtalk-chat-title { color: #111827; font-size: 17px; font-weight: 700; }
-    .dingtalk-chat-sub { margin-top: 4px; color: #75849A; font-size: 11px; }
-    .dingtalk-chat-title-row { gap: 7px; }
-    .dingtalk-chat-count { color: #8795A7; }
-    .dingtalk-chat-chip { border-radius: 3px; }
-    .dingtalk-chat-tools { gap: 1px; }
-    .dingtalk-chat-body {
-      padding: 18px 17px 24px;
-      gap: 15px;
-      background-color: #F1F4F8;
-      background-image: none;
-      background-repeat: repeat;
-      background-position: 0 0;
-      background-size: ${WATERMARK_TILE_WIDTH}px ${WATERMARK_TILE_HEIGHT}px;
-    }
-    .dingtalk-watermark-settings.is-on {
-      color: #1677FF;
-      background: #E3EFFF;
-    }
-    .dingtalk-watermark-panel[hidden] { display: none !important; }
-    .dingtalk-watermark-panel {
-      position: absolute;
-      top: 66px;
-      right: 16px;
-      z-index: 500;
-      width: 310px;
-      padding: 16px;
-      border: 1px solid #D6DEE8;
-      border-radius: 10px;
-      background: #FFFFFF;
-      box-shadow: 0 12px 34px rgba(36, 58, 86, .18);
-      color: #25364B;
-      font: 13px var(--dt-font);
-    }
-    .dingtalk-watermark-head,
-    .dingtalk-watermark-switch-row,
-    .dingtalk-watermark-actions {
-      display: flex;
-      align-items: center;
-    }
-    .dingtalk-watermark-head { justify-content: space-between; margin-bottom: 14px; }
-    .dingtalk-watermark-head strong { color: #172033; font-size: 15px; }
-    .dingtalk-watermark-close {
-      width: 26px;
-      height: 26px;
-      border: 0;
-      border-radius: 5px;
-      background: transparent;
-      color: #7D8B9D;
-      font-size: 20px;
-      line-height: 24px;
-      cursor: pointer;
-    }
-    .dingtalk-watermark-close:hover { background: #EEF3F8; }
-    .dingtalk-watermark-switch-row {
-      justify-content: space-between;
-      margin-bottom: 14px;
-      cursor: pointer;
-    }
-    .dingtalk-watermark-switch {
-      position: relative;
-      width: 38px;
-      height: 22px;
-      flex: 0 0 38px;
-    }
-    .dingtalk-watermark-switch input {
-      position: absolute;
-      width: 1px;
-      height: 1px;
-      opacity: 0;
-    }
-    .dingtalk-watermark-switch i {
-      position: absolute;
-      inset: 0;
-      border-radius: 12px;
-      background: #C5CED9;
-      transition: background .16s ease;
-    }
-    .dingtalk-watermark-switch i::after {
-      content: "";
-      position: absolute;
-      top: 3px;
-      left: 3px;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: #FFFFFF;
-      box-shadow: 0 1px 3px rgba(35, 52, 72, .24);
-      transition: transform .16s ease;
-    }
-    .dingtalk-watermark-switch input:checked + i { background: #1677FF; }
-    .dingtalk-watermark-switch input:checked + i::after { transform: translateX(16px); }
-    .dingtalk-watermark-switch input:focus-visible + i { outline: 2px solid #9CC5FF; outline-offset: 2px; }
-    .dingtalk-watermark-field { display: block; }
-    .dingtalk-watermark-field > span { display: block; margin-bottom: 7px; color: #536378; }
-    .dingtalk-watermark-text {
-      width: 100%;
-      height: 36px;
-      padding: 0 10px;
-      border: 1px solid #C9D3DF;
-      border-radius: 6px;
-      outline: none;
-      background: #FFFFFF;
-      color: #172033;
-      font: 13px var(--dt-font);
-      box-sizing: border-box;
-    }
-    .dingtalk-watermark-text:focus { border-color: #1677FF; box-shadow: 0 0 0 2px rgba(22, 119, 255,.13); }
-    .dingtalk-watermark-hint { margin-top: 7px; color: #8B98AA; font-size: 11px; line-height: 1.5; }
-    .dingtalk-watermark-error { min-height: 18px; margin-top: 5px; color: #D84C4C; font-size: 11px; }
-    .dingtalk-watermark-actions { justify-content: flex-end; gap: 8px; margin-top: 8px; }
-    .dingtalk-watermark-actions button {
-      min-width: 64px;
-      height: 32px;
-      border: 1px solid #CCD6E2;
-      border-radius: 6px;
-      background: #FFFFFF;
-      color: #526175;
-      font: 13px var(--dt-font);
-      cursor: pointer;
-    }
-    .dingtalk-watermark-actions .dingtalk-watermark-save {
-      border-color: #1677FF;
-      background: #1677FF;
-      color: #FFFFFF;
-    }
-    .dingtalk-watermark-actions .dingtalk-watermark-save:hover { background: #2F78E8; }
-    .dingtalk-msg { max-width: 82%; gap: 9px; }
-    .dingtalk-msg-avatar { width: 34px; height: 34px; border-radius: 5px; }
-    .dingtalk-msg-name { color: #7F8EA2; font-size: 11px; }
-    .dingtalk-msg-bubble {
-      padding: 8px 11px;
-      border-radius: 5px !important;
-      font-size: 13px;
-      line-height: 1.55;
-    }
-    .dingtalk-msg-other .dingtalk-msg-bubble { background: #E4E7EC; }
-    .dingtalk-msg-me .dingtalk-msg-bubble { background: #BDE4FF; }
-    .dingtalk-msg-other .dingtalk-msg-bubble::before { border-right-color: #E4E7EC; }
-    .dingtalk-msg-me .dingtalk-msg-bubble::before { border-left-color: #BDE4FF; }
-    .dingtalk-msg-meta { color: #9AA7B8; }
-    .dingtalk-msg-time-sep { color: #94A2B4; }
-    .dingtalk-pinned-banner {
-      min-height: 58px;
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      margin: 6px 5px 0;
-      padding: 7px 12px;
-      flex: 0 0 auto;
-      border: 1px solid #BFD9FA;
-      border-radius: 5px;
-      background: #DDEEFF;
-      color: #3D536D;
-      font-size: 12px;
-    }
-    .dingtalk-pinned-avatar {
-      width: 30px;
-      height: 30px;
-      display: grid;
-      place-items: center;
-      flex: 0 0 30px;
-      border-radius: 4px;
-      background: #1677FF;
-      color: #FFFFFF;
-      font-weight: 700;
-    }
-    .dingtalk-pinned-content { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-    .dingtalk-pinned-content b { color: #38516D; font-weight: 500; }
-    .dingtalk-pinned-content span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .dingtalk-pinned-close { margin-left: auto; border: 0; background: transparent; color: #8291A4; cursor: pointer; }
-    .dingtalk-composer {
-      min-height: 174px;
-      padding: 0 16px 13px;
-      background: #F1F4F8;
-      border-top: 0;
-    }
-    .dingtalk-composer-card {
-      min-height: 160px;
-      position: relative;
-      border: 1px solid #D6DEE8;
-      border-radius: 8px;
-      background: #FFFFFF;
-      box-shadow: 0 1px 2px rgba(34,55,80,.03);
-      cursor: text;
-    }
-    .dingtalk-composer-card:hover { border: 1px solid #B8D0EF; box-shadow: none; }
-    .dingtalk-composer-tools { padding: 9px 10px 1px; }
-    textarea.dingtalk-chat-compose {
-      order: 3;
-      display: block;
-      box-sizing: border-box;
-      min-height: 96px;
-      max-height: 180px;
-      padding: 8px 12px 12px;
-      resize: none;
-      overflow-y: auto;
-      outline: 0;
-      color: #1F2D3D;
-      line-height: 1.55;
-      cursor: text;
-    }
-    textarea.dingtalk-chat-compose::placeholder { color: #A8B0BC; opacity: 1; }
-    textarea.dingtalk-chat-compose:focus { color: #1F2D3D; }
-    .dingtalk-compose-status {
-      min-width: 0;
-      margin-left: 6px;
-      overflow: hidden;
-      color: #8795A8;
-      font-size: 11px;
-      white-space: nowrap;
-      text-overflow: ellipsis;
-    }
-    .dingtalk-compose-status.busy { color: #1677FF; }
-    .dingtalk-compose-status.error { color: #E45C5C; }
-    .dingtalk-compose-status.success { color: #31A05D; }
-    .dingtalk-reply-target {
-      order: 2;
-      min-height: 26px;
-      margin: 4px 12px 0;
-      padding: 4px 8px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      border-left: 2px solid #1677FF;
-      background: #F3F7FC;
-      color: #65758A;
-      font-size: 11px;
-    }
-    .dingtalk-reply-target[hidden] { display: none !important; }
-    .dingtalk-reply-target span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .dingtalk-reply-cancel {
-      margin-left: auto;
-      padding: 0 2px;
-      border: 0;
-      background: transparent;
-      color: #8795A8;
-      cursor: pointer;
-    }
-    .dingtalk-send-btn {
-      margin: 0 4px 0 8px;
-      align-self: center;
-      color: #A8B0BC;
-      background: transparent;
-      border: 0;
-      cursor: default;
-    }
-    .dingtalk-send-btn:not(:disabled) { color: #1677FF; cursor: pointer; }
-    .dingtalk-send-btn:not(:disabled):hover { background: #EEF5FF; }
-
-    /* 本人消息编辑弹窗。 */
-    .dingtalk-edit-dialog,
-    .dingtalk-edit-dialog * { box-sizing: border-box; }
-    .dingtalk-edit-dialog[hidden] { display: none !important; }
-    .dingtalk-edit-dialog {
-      position: fixed;
-      inset: 0;
-      z-index: 12000;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      background: rgba(24, 35, 49, .42);
-      font-family: var(--dt-font);
-    }
-    .dingtalk-edit-dialog-card {
-      width: min(560px, calc(100vw - 32px));
-      max-height: calc(100vh - 40px);
-      display: flex;
-      flex-direction: column;
-      padding: 18px;
-      border: 1px solid #D6DEE8;
-      border-radius: 10px;
-      background: #FFFFFF;
-      box-shadow: 0 18px 50px rgba(30, 48, 71, .24);
-      color: #172033;
-    }
-    .dingtalk-edit-dialog-head,
-    .dingtalk-edit-dialog-actions {
-      display: flex;
-      align-items: center;
-    }
-    .dingtalk-edit-dialog-head { justify-content: space-between; margin-bottom: 12px; }
-    .dingtalk-edit-dialog-title { font-size: 16px; font-weight: 600; }
-    .dingtalk-edit-dialog-close {
-      width: 28px;
-      height: 28px;
-      padding: 0;
-      border: 0;
-      border-radius: 5px;
-      background: transparent;
-      color: #7D8B9D;
-      font-size: 21px;
-      line-height: 26px;
-      cursor: pointer;
-    }
-    .dingtalk-edit-dialog-close:hover { background: #EEF3F8; }
-    .dingtalk-edit-input {
-      width: 100%;
-      min-height: 180px;
-      max-height: 55vh;
-      padding: 11px 12px;
-      resize: vertical;
-      border: 1px solid #C9D3DF;
-      border-radius: 7px;
-      outline: 0;
-      background: #FFFFFF;
-      color: #172033;
-      font: 14px/1.6 var(--dt-font);
-    }
-    .dingtalk-edit-input:focus { border-color: #1677FF; box-shadow: 0 0 0 2px rgba(22, 119, 255,.13); }
-    .dingtalk-edit-status { min-height: 20px; padding-top: 6px; color: #8795A8; font-size: 12px; }
-    .dingtalk-edit-status.error { color: #D84C4C; }
-    .dingtalk-edit-status.busy { color: #1677FF; }
-    .dingtalk-edit-status.success { color: #07A35A; }
-    .dingtalk-edit-dialog-actions { justify-content: flex-end; gap: 8px; }
-    .dingtalk-edit-dialog-actions button {
-      min-width: 68px;
-      height: 32px;
-      border: 1px solid #CCD6E2;
-      border-radius: 6px;
-      background: #FFFFFF;
-      color: #526175;
-      font: 13px var(--dt-font);
-      cursor: pointer;
-    }
-    .dingtalk-edit-dialog-actions .dingtalk-edit-save {
-      border-color: #1677FF;
-      background: #1677FF;
-      color: #FFFFFF;
-    }
-    .dingtalk-edit-dialog-actions .dingtalk-edit-save:disabled { opacity: .5; cursor: default; }
-
-    /* 最终兜底：后续响应式规则也不能把后台原生编辑器带回屏幕。 */
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.open,
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.edit-title,
-    .${ROOT_CLASS}.${LOCK_CLASS} #reply-control.fullscreen {
-      inset: 0 auto auto -10000px !important;
-      right: auto !important;
-      width: 2px !important;
-      height: 2px !important;
-      opacity: 0 !important;
-      visibility: hidden !important;
-      clip-path: inset(50%) !important;
-      pointer-events: none !important;
-    }
-
-    /* 右侧群成员栏 */
-    .dingtalk-member-panel {
-      position: fixed;
-      top: 0;
-      right: 0;
-      bottom: 0;
-      width: var(--dt-members);
-      z-index: 421;
-      display: flex;
-      flex-direction: column;
-      background: #FFFFFF;
-      border-left: 1px solid #D8E0E9;
-      font-family: var(--dt-font);
-    }
-    .dingtalk-member-header {
-      height: 80px;
-      display: flex;
-      align-items: flex-end;
-      justify-content: space-between;
-      padding: 0 12px 10px;
-      flex: 0 0 80px;
-      border-bottom: 1px solid #E2E7ED;
-      color: #536378;
-      font-size: 12px;
-    }
-    .dingtalk-member-header b { font-weight: 400; }
-    .dingtalk-member-actions { display: flex; gap: 8px; color: #697B92; }
-    .dingtalk-member-actions svg { width: 14px; height: 14px; }
-    .dingtalk-member-body { flex: 1; overflow-y: auto; padding: 8px 10px 18px; }
-    .dingtalk-member-section + .dingtalk-member-section { margin-top: 10px; }
-    .dingtalk-member-section-title { padding: 4px 0 6px; color: #D99016; font-size: 11px; }
-    .dingtalk-member-section + .dingtalk-member-section .dingtalk-member-section-title { color: #42A45D; }
-    .dingtalk-member-row { height: 28px; display: flex; align-items: center; gap: 7px; min-width: 0; }
-    .dingtalk-member-avatar {
-      width: 18px;
-      height: 18px;
-      display: grid;
-      place-items: center;
-      flex: 0 0 18px;
-      overflow: hidden;
-      border-radius: 3px;
-      color: #FFFFFF;
-      font-size: 8px;
-      font-weight: 700;
-    }
-    .dingtalk-member-avatar img { width: 100%; height: 100%; object-fit: cover; }
-    .dingtalk-member-name { min-width: 0; overflow: hidden; color: #25364B; font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
-    .dingtalk-member-role { margin-left: auto; padding: 1px 4px; border-radius: 3px; background: #EEF2F7; color: #8C98A8; font-size: 9px; }
-    @media (max-width: 1100px) {
-      .dingtalk-member-panel { display: none; }
-      .${ROOT_CLASS}.dingtalk-members-open .dingtalk-chat-panel { right: 0; }
-    }
-    @media (max-width: 1000px) {
-      .${ROOT_CLASS} { --dt-nav: 68px !important; }
-      .dingtalk-current-user-name,
-      .dingtalk-rail-item > span,
-      .dingtalk-rail-groups,
-      .dingtalk-rail-bottom span { display: none !important; }
-      .dingtalk-rail-head { justify-content: center; padding: 0; }
-      .dingtalk-rail-items { padding: 4px 8px; }
-      .dingtalk-rail-item { justify-content: center; padding: 0; }
-      .dingtalk-watermark-panel { right: 10px; width: min(310px, calc(100vw - 96px)); }
-    }
-  `;
-
-  /* 钉钉深色模式：使用官方深色配色表中的分层灰阶与 #1668DC 强调色。 */
-  const DINGTALK_DARK_REFINEMENTS = String.raw`
-    .${ROOT_CLASS}.dingtalk-dark {
-      color-scheme: dark !important;
-      --dt-blue: #1668DC;
-      --dt-blue-hover: #4D9CFF;
-      --dt-blue-soft: rgba(22, 104, 220, .16);
-      --dt-blue-chip: #173153;
-      --dt-title: #1668DC;
-      --dt-accent: #1668DC;
-      --dt-accent-soft: rgba(22, 104, 220, .16);
-      --dt-nav2-bg: #101011;
-      --dt-nav2-border: #2A2C2E;
-      --dt-text: #F7F7F7;
-      --dt-text-2: rgba(250, 252, 255, .72);
-      --dt-text-3: rgba(250, 252, 255, .55);
-      --dt-text-4: rgba(250, 252, 255, .4);
-      --dt-bg: #101011;
-      --dt-chat-bg: #101011;
-      --dt-hover: #272829;
-      --dt-active: rgba(22, 104, 220, .25);
-      --dt-bubble-other: #303031;
-      --dt-bubble-me: #093159;
-      --dt-border: rgba(255, 255, 255, .1);
-      --dt-border-strong: rgba(255, 255, 255, .2);
-      --dt-danger: #FF5962;
-      --dt-rail-bg: #000000;
-      --dt-surface-0: #000000;
-      --dt-surface-1: #101011;
-      --dt-surface-2: #181819;
-      --dt-surface-3: #202021;
-      --dt-surface-4: #2C2C2D;
-      --dt-divider: #2A2C2E;
-      --primary: #F7F7F7;
-      --primary-medium: rgba(250, 252, 255, .72);
-      --primary-low: rgba(250, 252, 255, .55);
-      --secondary: #101011;
-      --tertiary: #1668DC;
-      --header_background: #101011;
-      --header_primary: #F7F7F7;
-      --d-hover: #272829;
-      --d-sidebar-background: #101011;
-      --d-sidebar-border-color: #2A2C2E;
-    }
-
-    html.${ROOT_CLASS}.dingtalk-dark,
-    html.${ROOT_CLASS}.dingtalk-dark body {
-      color-scheme: dark !important;
-      background: var(--dt-surface-0) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark #main-outlet-wrapper,
-    html.${ROOT_CLASS}.dingtalk-dark #main-outlet {
-      background: var(--dt-surface-0) !important;
-      color: var(--dt-text) !important;
-    }
-
-    /* 原生展开栏与通知菜单 */
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper {
-      background-color: var(--dt-surface-1) !important;
-      border-right-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-      --primary: #F7F7F7;
-      --primary-medium: rgba(250, 252, 255, .72);
-      --primary-low: rgba(250, 252, 255, .55);
-      --primary-low-mid: #595B5E;
-      --primary-very-low: #1F2022;
-      --primary-50: #161718;
-      --primary-100: #1B1C1D;
-      --primary-200: #2A2C2E;
-      --primary-300: #3F4143;
-      --secondary: #101011;
-      --tertiary: #1668DC;
-      --quaternary: #1668DC;
-      --d-hover: #272829;
-      --d-sidebar-background: #101011;
-      --d-sidebar-border-color: #2A2C2E;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-section-link {
-      color: rgba(250, 252, 255, .72) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-section-link:hover {
-      background-color: #272829 !important;
-      color: #F7F7F7 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-section-link.active {
-      background-color: rgba(22, 104, 220, .2) !important;
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content .fk-d-menu__inner-content,
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content > .dropdown-menu,
-    html.${ROOT_CLASS}.dingtalk-dark body .sidebar-wrapper .sidebar-more-section-content .dropdown-menu {
-      background-color: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, .45) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .user-menu.dingtalk-user-menu-float,
-    html.${ROOT_CLASS}.dingtalk-dark .user-menu.revamped.menu-panel.dingtalk-user-menu-float,
-    html.${ROOT_CLASS}.dingtalk-dark .user-menu.menu-panel.dingtalk-user-menu-float {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, .45) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .user-menu.dingtalk-user-menu-float * {
-      color: inherit;
-      border-color: var(--dt-divider);
-    }
-
-    /* 工作台导航 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail {
-      background: var(--dt-surface-0) !important;
-      border-right-color: var(--dt-divider) !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-current-user-name,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-current-user-name {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-avatar {
-      background: #1668DC !important;
-      color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-avatar.is-notif-pinned {
-      box-shadow: 0 0 0 2px var(--dt-surface-0), 0 0 0 4px #2DC252 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-avatar-badge {
-      box-shadow: 0 0 0 2px var(--dt-surface-0) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-org-chip {
-      background: rgba(255, 255, 255, .05);
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-org-chip:hover {
-      background: rgba(255, 255, 255, .1);
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-org-logo {
-      background: linear-gradient(145deg, #4D9CFF, #235BA3);
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-group-item {
-      color: rgba(250, 252, 255, .72) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item svg,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-group-item svg {
-      color: rgba(250, 252, 255, .55) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item:hover,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-group-item:hover {
-      background: rgba(255, 255, 255, .07) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item.active,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-more.is-on {
-      background: rgba(22, 104, 220, .2) !important;
-      color: #1668DC !important;
-      box-shadow: none !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item.active svg,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-more.is-on svg {
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-toggle.is-dark {
-      background: rgba(22, 104, 220, .2) !important;
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-toggle.is-dark svg {
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-group-title,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-group-unread,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-bottom .dingtalk-rail-item {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-group-item svg,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-item svg {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-badge {
-      box-shadow: 0 0 0 2px var(--dt-surface-0) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-resizer:hover,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-rail-resizer.dragging,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-resizer:hover,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-resizer.dragging {
-      background: rgba(22, 104, 220, .35) !important;
-    }
-
-    /* 外观切换菜单 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-menu {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, .48) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-menu-title,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-menu button {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-menu button:hover {
-      background: rgba(255, 255, 255, .08) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-theme-menu button.is-active {
-      background: rgba(22, 104, 220, .2) !important;
-      color: #1668DC !important;
-    }
-
-    /* 会话列表 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-panel {
-      background: var(--dt-surface-2) !important;
-      border-right-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-search form {
-      background: var(--dt-surface-4) !important;
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-search form:focus-within {
-      background: var(--dt-surface-3) !important;
-      box-shadow: inset 0 0 0 1px rgba(22, 104, 220, .65) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-search input,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-search form > input[type="search"] {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-search input::placeholder {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-add,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chip-icon {
-      background: var(--dt-surface-4) !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-add:hover,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chip-icon:hover {
-      background: #3F4143 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-chips {
-      background: var(--dt-surface-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chip {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chip.active {
-      background: var(--dt-surface-4) !important;
-      color: var(--dt-text) !important;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, .35) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-nav {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, .42) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-nav a {
-      background: var(--dt-surface-2) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-nav a:hover {
-      background: var(--dt-hover) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-nav a.active {
-      background: rgba(22, 104, 220, .2) !important;
-      border-color: rgba(22, 104, 220, .45) !important;
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv:hover {
-      background: var(--dt-hover) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv.active {
-      background: #3D7ACC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-name {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-msg,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-time {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-name,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-msg,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-time {
-      color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-tag {
-      background: rgba(22, 104, 220, .2) !important;
-      border-color: rgba(22, 104, 220, .45) !important;
-      color: #80B7FF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv.active .dingtalk-conv-tag {
-      background: rgba(255, 255, 255, .13) !important;
-      border-color: rgba(255, 255, 255, .35) !important;
-      color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-avatar.is-group,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-conv-avatar.is-grid-mask {
-      background: var(--dt-surface-4) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-status {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-list-body::-webkit-scrollbar-thumb,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-body::-webkit-scrollbar-thumb {
-      background: #3F4143 !important;
-    }
-
-    /* 聊天区与消息气泡 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-panel {
-      background: var(--dt-surface-1) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-header {
-      background: var(--dt-surface-2) !important;
-      border-bottom-color: var(--dt-divider) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-title {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-sub,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-count {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-chip {
-      background: rgba(22, 104, 220, .2) !important;
-      border-color: rgba(22, 104, 220, .45) !important;
-      color: #80B7FF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-icon-btn {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-icon-btn:hover {
-      background: rgba(255, 255, 255, .08) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-topic-bookmark.is-bookmarked {
-      background: rgba(22, 104, 220, .2) !important;
-      color: #80B7FF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-body {
-      background-color: var(--dt-surface-1) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-name,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-meta,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-time-sep {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-reply-reference {
-      color: var(--dt-text-2) !important;
-      background: rgba(22, 104, 220, .14) !important;
-      border-left-color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-reply-reference:hover {
-      background: rgba(22, 104, 220, .22) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-reply-reference-label { color: #80B7FF !important; }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-reply-reference-preview { color: var(--dt-text-3) !important; }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-bubble {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-other .dingtalk-msg-bubble {
-      background: #303031 !important;
-      box-shadow: none !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-me .dingtalk-msg-bubble {
-      background: #093159 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-other .dingtalk-msg-bubble::before {
-      border-right-color: #303031 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-me .dingtalk-msg-bubble::before {
-      border-left-color: #093159 !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-bubble pre {
-      background: rgba(255, 255, 255, .07) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-bubble blockquote {
-      background: rgba(22, 104, 220, .12) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-bubble a {
-      color: #80B7FF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-tool {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-tool:hover,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-tool.liked,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-tool.bookmarked {
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-msg-tools {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, .35) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-empty,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-error,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-loading {
-      color: var(--dt-text-3) !important;
-    }
-
-    /* 置顶消息、水印与回复输入区 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-pinned-banner {
-      background: #19191A !important;
-      border-color: #295794 !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-pinned-content b {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-pinned-close {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-panel {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, .5) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-head strong,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-field > span {
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-close:hover {
-      background: rgba(255, 255, 255, .08) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-text {
-      background: var(--dt-surface-4) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-hint,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-close,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-actions button {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-actions button {
-      background: var(--dt-surface-4) !important;
-      border-color: var(--dt-divider) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-watermark-actions .dingtalk-watermark-save {
-      background: #1668DC !important;
-      border-color: #1668DC !important;
-      color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-composer {
-      background: var(--dt-surface-1) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-composer-card {
-      background: var(--dt-surface-2) !important;
-      border-color: var(--dt-divider) !important;
-      box-shadow: none !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-composer-card:hover {
-      border-color: rgba(22, 104, 220, .55) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark textarea.dingtalk-chat-compose,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-chat-compose {
-      color: var(--dt-text) !important;
-      caret-color: #1668DC;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark textarea.dingtalk-chat-compose::placeholder {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-compose-status {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-reply-target {
-      background: rgba(255, 255, 255, .05) !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-send-btn:not(:disabled) {
-      color: #1668DC !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-send-btn:not(:disabled):hover {
-      background: rgba(22, 104, 220, .14) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-composer-tools .hint {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-card {
-      background: var(--dt-surface-3) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, .5) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-close:hover {
-      background: rgba(255, 255, 255, .08) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-close,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-status,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-actions button {
-      color: var(--dt-text-3) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-status.error { color: #FF6B73 !important; }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-status.busy { color: #1668DC !important; }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-status.success { color: #21C978 !important; }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-input,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-actions button {
-      background: var(--dt-surface-4) !important;
-      border-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-edit-dialog-actions .dingtalk-edit-save {
-      background: #1668DC !important;
-      border-color: #1668DC !important;
-      color: #FFFFFF !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-mode-fab {
-      background: #1668DC !important;
-      box-shadow: 0 5px 18px rgba(22, 104, 220, .32) !important;
-    }
-
-    /* 群成员栏 */
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-member-panel {
-      background: var(--dt-surface-2) !important;
-      border-left-color: var(--dt-divider) !important;
-      color: var(--dt-text) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-member-header {
-      border-bottom-color: var(--dt-divider) !important;
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-member-actions,
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-member-name {
-      color: var(--dt-text-2) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark .dingtalk-member-role {
-      background: var(--dt-surface-4) !important;
-      color: var(--dt-text-3) !important;
-    }
-
-    html.${ROOT_CLASS}.dingtalk-dark #d-splash {
-      background: var(--dt-surface-0) !important;
-    }
-    html.${ROOT_CLASS}.dingtalk-dark #d-splash .dots {
-      background-color: #1668DC !important;
-    }
-  `;
-
   /* ============================== 基础设施 ============================== */
 
   function injectStyle() {
@@ -3298,7 +630,7 @@
       (document.head || document.documentElement).appendChild(style);
     }
     // 始终刷新，避免旧版 CSS（挡住回复按钮）残留
-    style.textContent = `${RAW_CSS}\n${DINGTALK_REFINEMENTS}\n${DINGTALK_LATEST_REFINEMENTS}\n${DINGTALK_DARK_REFINEMENTS}`;
+    style.textContent = THEME_CSS;
   }
 
   let faviconObserver = null;
@@ -3939,7 +1271,6 @@
     });
   }
 
-
   /* ============================== 会话栏搜索 ============================== */
 
   function bindSearchBox(container) {
@@ -4441,33 +1772,6 @@
     });
   }
 
-  /* ============================== 窄图标条：假 icon（纯装饰） ============================== */
-
-  const STRIP_ITEMS = [
-    { icon: "menu" },
-    { icon: "chat", badge: 19 },
-    { icon: "calendar", badge: 1 },
-    { icon: "contacts" },
-    { icon: "wiki" },
-    { icon: "cloud" },
-    { icon: "task", badge: 11 },
-    { icon: "more" }
-  ];
-
-  function stripFakeHtml() {
-    return STRIP_ITEMS.map((it) =>
-      `<div class="dingtalk-strip-item">${ICONS[it.icon]}` +
-      (it.badge ? `<span class="dingtalk-strip-badge">${it.badge}</span>` : "") +
-      `</div>`
-    ).join("");
-  }
-
-  function ensureStrip() {
-    // 钉钉布局不使用窄条；若残留则移除
-    document.querySelector(".dingtalk-strip")?.remove();
-    return null;
-  }
-
   /* ============================== 展开栏：站点原生侧栏（原样搬入） ============================== */
 
   let categoriesCache = null; // [{id,name,slug,color}]
@@ -4812,7 +2116,7 @@
       : `${topic.posts_count || 0} 回复`;
     const tag = convCategoryTag(topic);
     return `
-      <a class="dingtalk-conv" href="${escapeHtml(topicHref(topic))}" data-topic-id="${topic.id}">
+      <a class="dingtalk-conv" href="${escapeHtml(topicHref(topic))}" data-topic-id="${escapeHtml(String(topic.id))}">
         ${convAvatarHtml(topic, usersById)}
         <span class="dingtalk-conv-info">
           <span class="dingtalk-conv-top">
@@ -4832,26 +2136,6 @@
 
   function isGroupConversation(topic) {
     return Math.abs(Number(topic.id) || 0) % 2 === 1;
-  }
-
-  function mulberry32(a) {
-    a |= 0;
-    return function () {
-      a = (a + 0x6D2B79F5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  function seededShuffle(arr, seed) {
-    const rng = mulberry32(seed);
-    const copy = arr.slice();
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
   }
 
   function groupAvatarHtml(topic, usersById) {
@@ -7153,7 +4437,9 @@
       const timer = setTimeout(() => {
         finish(new Error("发送状态未确认，请切换原生视图查看具体错误"));
       }, COMPOSER_SUBMIT_TIMEOUT_MS);
-      observer.observe(document.documentElement, { attributes: true, childList: true, subtree: true });
+      // 只观察 composer 容器：等待期间编辑器预览会随按键高频重渲染，全文档监听代价过高
+      const composerScope = document.querySelector("#reply-control") || document.documentElement;
+      observer.observe(composerScope, { attributes: true, childList: true, subtree: true });
       inspect();
     });
   }
@@ -7973,8 +5259,6 @@
     document.querySelector(".dingtalk-rail")?.remove();
     document.querySelector(".dingtalk-rail-resizer")?.remove();
     document.querySelector(".dingtalk-list-resizer")?.remove();
-    document.querySelector(".dingtalk-strip")?.remove();
-    document.querySelector(".dingtalk-titlebar")?.remove();
     document.querySelector(".dingtalk-theme-menu")?.remove();
     document.querySelector(".dingtalk-edit-dialog")?.remove();
   }
@@ -8007,7 +5291,6 @@
     if (!document.body) return;
 
     ensureRail();
-    ensureStrip();
     ensureRailResizer();
     applyRailWidth(getRailWidth());
 
@@ -8088,18 +5371,19 @@
       });
     }
 
-    const DINGTALK_UI_SEL = ".dingtalk-list-panel, .dingtalk-chat-panel, .dingtalk-member-panel, .dingtalk-image-viewer, .dingtalk-edit-dialog, .dingtalk-rail, .dingtalk-strip, .dingtalk-titlebar, .dingtalk-mode-fab, .dingtalk-theme-menu, #linuxdo-dingtalk-theme";
+    const DINGTALK_UI_SEL = ".dingtalk-list-panel, .dingtalk-chat-panel, .dingtalk-member-panel, .dingtalk-image-viewer, .dingtalk-edit-dialog, .dingtalk-rail, .dingtalk-mode-fab, .dingtalk-theme-menu, #linuxdo-dingtalk-theme";
     const NATIVE_BRIDGE_SEL = "#reply-control, .autocomplete, .autocomplete-container, .d-editor-popup, [data-identifier='emoji-picker'], .tag-chooser";
+    const OWN_OR_BRIDGE_SEL = `${DINGTALK_UI_SEL}, ${NATIVE_BRIDGE_SEL}`;
     const observer = new MutationObserver((mutations) => {
+      // 下一帧已有 applyTheme 待执行时直接跳过：applyTheme 内部会同步新楼层，无需逐条扫描
+      if (scheduled) return;
       // 忽略我们自己面板内部的 DOM 变动，否则点开筛选会立刻触发 applyTheme 回写/闪断
       const external = mutations.some((m) => {
         const t = m.target;
         if (!(t instanceof Element) && !(t instanceof CharacterData)) return true;
         const el = t instanceof Element ? t : t.parentElement;
         if (!el) return true;
-        if (el.closest(DINGTALK_UI_SEL) || el.closest(NATIVE_BRIDGE_SEL)) return false;
-        if (el.id === "linuxdo-dingtalk-theme") return false;
-        return true;
+        return !el.closest(OWN_OR_BRIDGE_SEL);
       });
       if (external) scheduleApply();
       scheduleSyncNewPosts();
@@ -8129,6 +5413,7 @@
     if (!window.__dingtalkNotifBadgeTimer) {
       window.__dingtalkNotifBadgeTimer = setInterval(() => {
         if (getViewMode() === "native" || otherThemeActive()) return;
+        if (document.hidden) return; // 后台标签页空转直接跳过
         if (!document.querySelector(".dingtalk-rail")) return;
         syncRail();
       }, 15000);

@@ -2,7 +2,7 @@
 
 把 [Linux DO](https://linux.do/) 的网页布局换成钉钉 7.x 桌面端风格，同时继续使用原站真实数据、路由、通知与回复能力。
 
-- 当前版本：**0.5.8.1**
+- 当前版本：**0.6.0**（以脚本头 `@version` 为准）
 - 用户脚本：[`linuxdo-dingtalk.user.js`](linuxdo-dingtalk.user.js)
 - 许可证：MIT
 
@@ -27,10 +27,10 @@
 Raw 安装入口：
 
 ```text
-https://github.com/<你的用户名>/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
+https://github.com/ddsyw/linuxdo-dingtalk-ui/raw/main/linuxdo-dingtalk.user.js
 ```
 
-**更新**：重新打开 Raw 链接 → Tampermonkey 会显示「重新安装」，点击即覆盖更新。
+**更新**：脚本头已内置 `@updateURL` / `@downloadURL`，Tampermonkey 会按其检查周期自动提示更新；也可以随时重开 Raw 链接手动覆盖。
 
 ## 操作指南
 
@@ -90,11 +90,21 @@ localStorage.removeItem("linuxdo-dingtalk-view"),location.reload()
 **设置（视图 / 主题 / 宽度）会和其他皮肤脚本互相影响吗？**
 不会。本脚本所有本地存储键使用独立的 `linuxdo-dingtalk-*` 前缀。
 
+**会话列表的「单聊 / 群聊」分组是真实的吗？**
+是装饰性分组：按话题 ID 奇偶随机分配，不影响任何功能；未读数、回复、定位都是真实数据。
+
 ## 项目结构
 
 ```text
 linuxdo-dingtalk-ui/
-├─ linuxdo-dingtalk.user.js   # 唯一交付物：油猴脚本（无构建步骤）
+├─ src/
+│  ├─ theme.css              # 全部皮肤样式（可 lint、可高亮）
+│  ├─ pure.js                # 纯函数：escapeHtml / 路由解析 / 伪随机等，node --test 直接单测
+│  └─ main.js                # 主体逻辑（DOM、网络、面板编排）
+├─ tests/pure.test.mjs        # 纯函数单测（node:test，零依赖）
+├─ build.mjs                 # 零依赖构建：src/ → 单文件 linuxdo-dingtalk.user.js
+├─ linuxdo-dingtalk.user.js   # 唯一交付物：构建产物（随 src 一起提交）
+├─ .github/workflows/ci.yml   # CI：构建 + 语法校验 + 单测 + 产物同步检查
 ├─ README.md
 ├─ LICENSE                     # MIT
 └─ snapshot/                   # 截图
@@ -103,11 +113,17 @@ linuxdo-dingtalk-ui/
 ## 开发
 
 ```sh
-node --check linuxdo-dingtalk.user.js   # 语法校验
+node build.mjs                        # 构建单文件用户脚本
+node --check linuxdo-dingtalk.user.js # 语法校验
+node --test tests                     # 纯函数单测
+npm run check                         # 三合一
 ```
+
+改完 `src/` 后必须重新构建并连同产物一起提交，CI 会用 `git diff --exit-code` 拦截忘了重新构建的提交。版本号与下载地址只改 `package.json`（`version` / `downloadUrl`），构建时自动注入脚本头。
 
 ## 更新日志
 
+- **0.6.0** — 工程化重构与性能优化：源码拆分为 `src/`（theme.css + pure.js + main.js）+ 零依赖 `build.mjs`，交付物仍是单文件脚本；新增 node:test 纯函数单测与 GitHub Actions CI；脚本头内置 `@updateURL`/`@downloadURL`（Tampermonkey 自动检查更新）与 `@noframes`（iframe 双保险）；主 MutationObserver 合并选择器并在待渲染帧直接跳过、composer 等待观察范围缩小到 `#reply-control`；`api()` 增加 15s 超时与一次重试；角标定时器后台标签页跳过；删除飞书 fork 残留的 strip / titlebar 死代码；快照图压缩 66%
 - **0.5.8.1** — 首个钉钉版：全量换肤（类名 / token / 图标栏 / 配色 / favicon）、与其他外观脚本互斥避让、独立的 localStorage 前缀；修复启动时栏宽被钳制到 138px 的问题
 
 ## 声明
